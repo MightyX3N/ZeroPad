@@ -178,8 +178,6 @@ pub struct TouchpadConfig {
     pub haptics: bool,
     /// Stick modes: lifts small movements past the game's own stick dead zone (0..0.6).
     pub anti_deadzone: f32,
-    /// Camera swipe: a quick swipe keeps turning after lifting the finger and slows down.
-    pub trackball: bool,
 }
 
 impl Default for TouchpadConfig {
@@ -195,7 +193,6 @@ impl Default for TouchpadConfig {
             right: XboxButton::DPadRight,
             haptics: true,
             anti_deadzone: 0.4,
-            trackball: true,
         }
     }
 }
@@ -333,10 +330,6 @@ pub struct Mapper {
     swipe_target: [(f32, f32); 2],
     swipe_from: [Option<Touch>; 2],
     since_move: [f32; 2],
-    /// Recent finger speed (pad widths per second), for the trackball flick.
-    vel_avg: [(f32, f32); 2],
-    /// Trackball: speed still rolling after the finger left (pad widths per second).
-    momentum: [(f32, f32); 2],
     tick_anchor: [Option<Touch>; 2],
     dir: [Option<usize>; 2],
     pub gyro_active: bool,
@@ -358,8 +351,9 @@ const SWIPE_FULL_SPEED: f32 = 1.0;
 const SWIPE_JITTER: f32 = 0.004;
 /// No new position for this long = the finger stopped.
 const SWIPE_STILL_SECS: f32 = 0.04;
-/// Trackball slow-down in pad widths per second², like DS4Windows' default friction.
-const TRACKBALL_FRICTION: f32 = 1.5;
+/// Below this share of full speed the stick ramps up from 0 to the dead zone fix instead of
+/// jumping to it (like Steam's Enhance Small Movement Precision below 100).
+const SWIPE_RAMP: f32 = 0.06;
 /// Stick position: centre zone and the distance from the centre that is full stick (0..1).
 const POSITION_CENTRE: f32 = 0.08;
 const POSITION_FULL: f32 = 0.85;
@@ -430,72 +424,51 @@ impl Mapper {
         self.prev_pressed
     }
 
-    /// Camera swipe: the speed of the finger becomes the stick, so the camera follows the finger
-    /// like a laptop touchpad and stops when the finger stops. With the trackball option, a quick
-    /// swipe keeps turning after lifting and slows down.
+    /// Camera swipe, as Steam's "As Joystick" trackpad behaviour: the speed of the finger becomes
+    /// the stick, so the camera follows the finger and stops as soon as the finger stops or lifts.
+    /// Slow movements start at the game dead zone fix (Steam's "Minimum Joystick Output") but very
+    /// slow ones ramp up to it smoothly (Steam's "Enhance Small Movement Precision"), so aiming
+    /// doesn't jump.
     fn swipe(&mut self, pad: usize, touch: Option<Touch>, dt: f32, cfg: &TouchpadConfig) -> (f32, f32) {
         let full = SWIPE_FULL_SPEED / cfg.sensitivity.max(0.05);
-        match touch {
+        let Some(t) = touch else {
+            self.swipe[pad] = (0.0, 0.0);
+            self.swipe_target[pad] = (0.0, 0.0);
+            self.swipe_from[pad] = None;
+            return (0.0, 0.0);
+        };
+        self.since_move[pad] += dt;
+        match self.swipe_from[pad] {
             None => {
-                if self.swipe_from[pad].is_some() {
-                    // Finger lifted: start rolling with its recent speed (trackball), or stop.
-                    self.momentum[pad] = if cfg.trackball { self.vel_avg[pad] } else { (0.0, 0.0) };
-                    let (mx, my) = self.momentum[pad];
-                    if (mx * mx + my * my).sqrt() < full * 0.15 {
-                        self.momentum[pad] = (0.0, 0.0);
-                    }
-                }
-                self.swipe[pad] = (0.0, 0.0);
-                self.swipe_target[pad] = (0.0, 0.0);
-                self.swipe_from[pad] = None;
-                self.vel_avg[pad] = (0.0, 0.0);
-                let (mx, my) = self.momentum[pad];
-                let m = (mx * mx + my * my).sqrt();
-                if m <= 0.0 {
-                    return (0.0, 0.0);
-                }
-                let nm = (m - TRACKBALL_FRICTION * dt).max(0.0);
-                self.momentum[pad] = (mx / m * nm, my / m * nm);
-                radial_out(mx, my, (nm / full).min(1.0), cfg.anti_deadzone)
+                self.swipe_from[pad] = Some(t);
+                self.since_move[pad] = 0.0;
             }
-            Some(t) => {
-                self.momentum[pad] = (0.0, 0.0); // touching stops a rolling trackball
-                self.since_move[pad] += dt;
-                match self.swipe_from[pad] {
-                    None => {
-                        self.swipe_from[pad] = Some(t);
-                        self.since_move[pad] = 0.0;
-                    }
-                    Some(from) => {
-                        let (ddx, ddy) = (t.x - from.x, from.y - t.y);
-                        if (ddx * ddx + ddy * ddy).sqrt() >= SWIPE_JITTER {
-                            let secs = self.since_move[pad].max(0.002);
-                            self.swipe_target[pad] = (ddx / secs, ddy / secs);
-                            self.swipe_from[pad] = Some(t);
-                            self.since_move[pad] = 0.0;
-                        } else if self.since_move[pad] > SWIPE_STILL_SECS {
-                            self.swipe_target[pad] = (0.0, 0.0);
-                        }
-                    }
+            Some(from) => {
+                let (ddx, ddy) = (t.x - from.x, from.y - t.y);
+                if (ddx * ddx + ddy * ddy).sqrt() >= SWIPE_JITTER {
+                    let secs = self.since_move[pad].max(0.002);
+                    self.swipe_target[pad] = (ddx / secs, ddy / secs);
+                    self.swipe_from[pad] = Some(t);
+                    self.since_move[pad] = 0.0;
+                } else if self.since_move[pad] > SWIPE_STILL_SECS {
+                    self.swipe_target[pad] = (0.0, 0.0);
                 }
-                // Smooth a little between touch reports; also keep the recent speed for a flick.
-                let a = 1.0 - (-dt / 0.010).exp();
-                let (tx, ty) = self.swipe_target[pad];
-                let s = &mut self.swipe[pad];
-                s.0 += (tx - s.0) * a;
-                s.1 += (ty - s.1) * a;
-                let b = 1.0 - (-dt / 0.030).exp();
-                let v = &mut self.vel_avg[pad];
-                v.0 += (tx - v.0) * b;
-                v.1 += (ty - v.1) * b;
-                let (sx, sy) = self.swipe[pad];
-                let m = (sx * sx + sy * sy).sqrt();
-                if m < full * 0.02 {
-                    return (0.0, 0.0);
-                }
-                radial_out(sx, sy, (m / full).min(1.0), cfg.anti_deadzone)
             }
         }
+        // Smooth a little between touch reports.
+        let a = 1.0 - (-dt / 0.010).exp();
+        let (tx, ty) = self.swipe_target[pad];
+        let s = &mut self.swipe[pad];
+        s.0 += (tx - s.0) * a;
+        s.1 += (ty - s.1) * a;
+        let (sx, sy) = self.swipe[pad];
+        let r = ((sx * sx + sy * sy).sqrt() / full).min(1.0);
+        if r < 0.01 {
+            return (0.0, 0.0);
+        }
+        let adz = cfg.anti_deadzone;
+        let len = if r < SWIPE_RAMP { adz * r / SWIPE_RAMP } else { adz + (1.0 - adz) * (r - SWIPE_RAMP) / (1.0 - SWIPE_RAMP) };
+        radial_out(sx, sy, len, 0.0)
     }
 
     pub fn map(&mut self, raw: &RawState, p: &Profile, haptics_supported: bool) -> (GamepadFrame, Vec<Haptic>) {
@@ -802,7 +775,6 @@ mod tests {
         let mut p = Profile::default();
         p.touchpads[1].mode = TouchpadMode::StickSwipe;
         p.touchpads[1].stick = Stick::Right;
-        p.touchpads[1].trackball = false;
         let mut m = Mapper::default();
         let mut r = raw();
         // A normal swipe, half a touchpad width per second: the camera turns at more than half speed.
@@ -847,42 +819,37 @@ mod tests {
         }
         assert!(min_after_start > 0.6, "no dropouts between touch reports: {min_after_start}");
         r.touch[1] = None;
-        assert_eq!(m.map(&r, &p, true).0.right_x, 0.0, "lifting the finger stops (trackball off)");
+        assert_eq!(m.map(&r, &p, true).0.right_x, 0.0, "lifting the finger stops at once");
     }
 
     #[test]
-    fn trackball_keeps_rolling_after_a_flick_then_stops() {
+    fn quick_swipe_stops_when_finger_lifts_and_very_slow_ramps() {
         let mut p = Profile::default();
         p.touchpads[1].mode = TouchpadMode::StickSwipe;
         let mut m = Mapper::default();
         let mut r = raw();
         let mut x = 0.1;
         for _ in 0..25 {
-            x += 1.5 * r.dt; // a quick flick
+            x += 1.5 * r.dt; // a quick flick: full stick while moving
             r.touch[1] = Some(Touch { x, y: 0.5 });
-            m.map(&r, &p, false);
+            assert!(m.map(&r, &p, false).0.right_x >= 0.0);
         }
+        assert!(m.map(&r, &p, false).0.right_x > 0.95);
         r.touch[1] = None;
-        let just_after = m.map(&r, &p, false).0.right_x;
-        assert!(just_after > 0.8, "still turning right after lifting: {just_after}");
-        let mut t = 0.0;
-        while m.map(&r, &p, false).0.right_x > 0.0 {
-            t += r.dt;
-            assert!(t < 2.0, "trackball must slow down and stop");
-        }
-        assert!(t > 0.3, "rolls for a moment: {t}");
-        // Touching again stops it at once.
-        for _ in 0..25 {
-            x -= 1.5 * r.dt;
+        assert_eq!(m.map(&r, &p, false).0.right_x, 0.0, "no rolling on after lifting");
+        // Very slow movement (just above jitter) gives a small output, not a jump to 40 %.
+        let mut m = Mapper::default();
+        r.dt = 0.004;
+        let mut outs = vec![];
+        for i in 0..400 {
+            if i % 25 == 0 {
+                x += 0.0045; // about 0.045 pad widths per second
+            }
             r.touch[1] = Some(Touch { x, y: 0.5 });
-            m.map(&r, &p, false);
+            outs.push(m.map(&r, &p, false).0.right_x);
         }
-        r.touch[1] = None;
-        m.map(&r, &p, false);
-        r.touch[1] = Some(Touch { x, y: 0.5 });
-        m.map(&r, &p, false);
-        m.map(&r, &p, false);
-        assert_eq!(m.map(&r, &p, false).0.right_x, 0.0);
+        let max = outs.iter().cloned().fold(0.0f32, f32::max);
+        assert!(max > 0.05 && max < 0.38, "very slow aim ramps smoothly: {max}");
     }
 
     #[test]

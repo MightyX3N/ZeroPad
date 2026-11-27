@@ -167,7 +167,7 @@ def keybinds(d):
         time.sleep(0.01)
     time.sleep(0.3)
     check(js(d, 'return window.__flashes') == flashes, f"a resting thumb does not vibrate ({js(d, 'return window.__flashes') - flashes} extra)")
-    check('Game dead zone fix' in text(d) and 'trackball' in text(d), 'dead zone fix and trackball settings shown')
+    check('Game dead zone fix' in text(d) and 'trackball' not in text(d), 'dead zone fix shown, no trackball')
     pad('touch 1 0 0.8 0.5')
 
     print('Gyro: aim with the right stick while the thumb rests on it')

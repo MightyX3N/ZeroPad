@@ -6604,7 +6604,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zeropad-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6618,7 +6618,7 @@ dependencies = [
 
 [[package]]
 name = "zeropad-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6639,7 +6639,7 @@ dependencies = [
 
 [[package]]
 name = "zeropad-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -6657,7 +6657,7 @@ dependencies = [
 
 [[package]]
 name = "zeropad-pads"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "sdl3",
