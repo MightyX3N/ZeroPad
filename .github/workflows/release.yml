@@ -1,7 +1,10 @@
 name: Release
+# A release is made when the version in VERSION changes on main (or by hand from the Actions tab).
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+    paths: ['VERSION']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -64,8 +67,14 @@ jobs:
           mkdir -p out
           cp target/release/bundle/dmg/*.dmg out/ZeroPad-${{ matrix.name }}.dmg
           tar -czf out/zeropad-cli-${{ matrix.name }}.tar.gz -C target/release zeropad-cli
+      - name: Read version
+        shell: bash
+        run: echo "VERSION=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VERSION }}
+          name: ZeroPad ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
           files: out/*
           draft: false
           prerelease: true
