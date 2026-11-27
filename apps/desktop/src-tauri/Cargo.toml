@@ -1,0 +1,30 @@
+[package]
+name = "zeropad-desktop"
+description = "ZeroPad desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zeropad"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeropad-core = { path = "../../../crates/zeropad-core" }
+zeropad-pads = { path = "../../../crates/zeropad-pads" }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+env_logger = "0.11"
+dirs = "6"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

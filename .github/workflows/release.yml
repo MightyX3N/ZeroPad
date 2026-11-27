@@ -1,0 +1,76 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev \
+            libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev \
+            libwayland-dev libdrm-dev libgbm-dev libegl-dev libdbus-1-dev cmake ninja-build
+      - name: Build the app
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npx tauri build
+      - name: Build the command line tool
+        run: cargo build --release -p zeropad-cli
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/ZeroPad | Out-Null
+          Copy-Item target/release/zeropad.exe out/ZeroPad/ZeroPad.exe
+          Copy-Item target/release/zeropad-cli.exe out/ZeroPad/zeropad-cli.exe
+          Copy-Item README.md out/ZeroPad/
+          Compress-Archive -Path out/ZeroPad -DestinationPath out/ZeroPad-${{ matrix.name }}-portable.zip
+          $setup = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
+          Compress-Archive -Path $setup.FullName -DestinationPath out/ZeroPad-${{ matrix.name }}-setup.zip
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p out
+          cp target/release/bundle/deb/*.deb out/ZeroPad-${{ matrix.name }}.deb
+          cp target/release/bundle/appimage/*.AppImage out/ZeroPad-${{ matrix.name }}.AppImage
+          tar -czf out/zeropad-cli-${{ matrix.name }}.tar.gz -C target/release zeropad-cli
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p out
+          cp target/release/bundle/dmg/*.dmg out/ZeroPad-${{ matrix.name }}.dmg
+          tar -czf out/zeropad-cli-${{ matrix.name }}.tar.gz -C target/release zeropad-cli
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          draft: false
+          prerelease: true
+          body: |
+            ZeroPad test build: connect the controllers on this computer to your Xbox.
+
+            Windows: download **ZeroPad-windows-x64-portable.zip**, unzip and run ZeroPad.exe (or use the setup zip to install).
+            Windows may warn that the app is unknown: choose More info → Run anyway.

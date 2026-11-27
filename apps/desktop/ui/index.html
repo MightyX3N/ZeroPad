@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroPad</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="logo">Zero<span>Pad</span></div>
+    <nav class="tabs" aria-label="Main" id="tabs">
+      <button type="button" data-view="playing" aria-current="page">Now playing</button>
+      <button type="button" data-view="pads">Controllers</button>
+      <button type="button" data-view="consoles">Consoles</button>
+    </nav>
+    <div class="pill" id="pill"><span class="dot" id="pillDot"></span><span id="pillText">Starting…</span></div>
+  </header>
+
+  <main id="main">
+    <section class="view" id="view-signin" hidden>
+      <div class="card narrow">
+        <h1>Sign in to Xbox</h1>
+        <p class="muted">Use the Microsoft account that is signed in on your Xbox. ZeroPad then connects the controllers on this computer to it.</p>
+        <div id="signinBody"></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-playing" hidden></section>
+    <section class="view" id="view-pads" hidden></section>
+    <section class="view" id="view-consoles" hidden></section>
+  </main>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

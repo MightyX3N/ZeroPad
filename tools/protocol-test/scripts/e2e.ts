@@ -82,7 +82,7 @@ async function runOne(page: Page, mode: 'none' | 'hidden' | 'low' | 'shown', exp
     await sleep(400)
     await page.evaluate(() => { (window as any).__press(0, 0, 0); (window as any).__axis(0, 0, 0); (window as any).__press(0, 7, 0) })
     await waitFor(page, `window.__zeropad.running.res.rumbleCount > 0`)
-    await sleep(1200) // let the stats tick
+    await waitFor(page, `window.__zeropad.running.res.framesSent > 10`) // stats tick after the network exchange
     const panel = await text(page, '#runPanel')
     check(/Rumble from Xbox\s+\d+ reports/.test(panel) && /triggers up to 70%/.test(panel), `test ${mode}: rumble incl. trigger rumble shown`)
     check(panel.includes('Mock Game'), `test ${mode}: running game shown`)

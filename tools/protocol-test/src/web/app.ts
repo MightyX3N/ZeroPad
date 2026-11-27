@@ -387,7 +387,9 @@ async function startTest(mode: VideoMode) {
         let last: { v: number; a: number; t: number } | null = null
         running.timers.push(setInterval(async () => {
             if (!running?.player) return
-            const st = await player._peerConnection.getStats()
+            res.framesSent = player._channels.input.framesSent
+            let st: RTCStatsReport
+            try { st = await player._peerConnection.getStats() } catch (e) { log('stats failed', String(e)); renderRun(); return }
             let v = 0, a = 0
             st.forEach((r: any) => {
                 if (r.type === 'inbound-rtp' && r.kind === 'video') v += r.bytesReceived || 0

@@ -154,6 +154,8 @@ async function handleOffer(s: Session, offerSdp: string) {
         }
     }
     const answer = await pc.createAnswer()
+    // The real Series X answers a=setup:passive (it is the DTLS server); do the same.
+    if (process.env.MOCK_DTLS_ACTIVE !== '1') answer.sdp = answer.sdp.replace(/a=setup:active/g, 'a=setup:passive')
     await pc.setLocalDescription(answer)
     s.sdpAnswer = JSON.stringify({ chat: 1, control: 3, input: 9, message: 1, sdp: pc.localDescription!.sdp, sdpType: 'answer', status: 'success' })
 }
@@ -171,9 +173,15 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://x')
     const p = url.pathname
-    if (req.headers.authorization !== 'Bearer mock-token' && p.startsWith('/v')) return json(res, 401, { error: 'bad token' })
+    if (req.headers.authorization !== 'Bearer mock-token' && /^\/v\d/.test(p)) return json(res, 401, { error: 'bad token' })
 
     if (p === '/mock/report') return json(res, 200, report)
+    // Xbox Live title hub (game name and picture), as used by the ZeroPad app.
+    const th = p.match(/^\/users\/xuid\((\d+)\)\/titles\/titleid\((\d+)\)\/decoration\/image$/)
+    if (th && req.headers.authorization?.startsWith('XBL3.0 x=')) {
+        report.titleLookups = (report.titleLookups || 0) + 1
+        return json(res, 200, { xuid: th[1], titles: [{ titleId: th[2], name: 'Mock Game', displayImage: 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400"><rect width="300" height="400" fill="#335"/><text x="150" y="210" font-size="40" text-anchor="middle" fill="#fff">Mock</text></svg>').toString('base64') }] })
+    }
     if (p === '/mock/reset') { for (const k of Object.keys(report)) (report as any)[k] = Array.isArray((report as any)[k]) ? [] : 0; return json(res, 200, {}) }
 
     if (p === '/v6/servers/home') {

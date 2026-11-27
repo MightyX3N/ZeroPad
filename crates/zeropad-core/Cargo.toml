@@ -1,0 +1,23 @@
+[package]
+name = "zeropad-core"
+description = "ZeroPad core: Xbox sign-in, Remote Play session and controller input protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+webrtc = "0.21"
+rtc = "0.21"
+local-ip-address = "0.6"
+urlencoding = "2"

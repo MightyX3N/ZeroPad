@@ -1,0 +1,24 @@
+[package]
+name = "zeropad-cli"
+description = "ZeroPad command line: sign in, list consoles, connect controllers to an Xbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zeropad-cli"
+path = "src/main.rs"
+
+[features]
+default = ["pads"]
+pads = ["dep:zeropad-pads"]
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeropad-core = { path = "../zeropad-core" }
+zeropad-pads = { path = "../zeropad-pads", optional = true }
+env_logger = "0.11"
+dirs = "6"

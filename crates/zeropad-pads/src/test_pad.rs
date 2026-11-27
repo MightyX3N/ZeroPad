@@ -1,0 +1,67 @@
+//! Test hook: with ZEROPAD_TEST_PAD_PORT set, the controller thread accepts simple UDP commands
+//! on 127.0.0.1:<port> and drives SDL virtual controllers, so end-to-end tests can "hold" a real
+//! controller through the same SDL code path. Inert unless the variable is set.
+//!
+//! Commands: "attach <name> <vendor hex> <product hex>", "button <n> <0|1>", "axis <n> <value>", "detach".
+
+use sdl3::sys::joystick::*;
+use std::ffi::CString;
+use std::net::UdpSocket;
+
+pub struct TestPads {
+    sock: UdpSocket,
+    pads: Vec<(SDL_JoystickID, *mut SDL_Joystick, CString)>,
+}
+
+impl TestPads {
+    pub fn from_env() -> Option<TestPads> {
+        let port: u16 = std::env::var("ZEROPAD_TEST_PAD_PORT").ok()?.parse().ok()?;
+        let sock = UdpSocket::bind(("127.0.0.1", port)).ok()?;
+        sock.set_nonblocking(true).ok()?;
+        log::warn!("test controller port open on 127.0.0.1:{port}");
+        Some(TestPads { sock, pads: Vec::new() })
+    }
+
+    pub fn poll(&mut self) {
+        let mut buf = [0u8; 256];
+        while let Ok(n) = self.sock.recv(&mut buf) {
+            let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+            let parts: Vec<&str> = msg.split_whitespace().collect();
+            unsafe {
+                match parts.as_slice() {
+                    ["attach", name, vid, pid] => {
+                        let name = CString::new(name.replace('_', " ")).unwrap_or_default();
+                        let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
+                        desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
+                        desc.r#type = SDL_JoystickType::GAMEPAD.0 as u16;
+                        desc.vendor_id = u16::from_str_radix(vid, 16).unwrap_or(0);
+                        desc.product_id = u16::from_str_radix(pid, 16).unwrap_or(0);
+                        desc.naxes = 6;
+                        desc.nbuttons = 15;
+                        desc.name = name.as_ptr();
+                        let id = SDL_AttachVirtualJoystick(&desc);
+                        let joy = SDL_OpenJoystick(id);
+                        self.pads.push((id, joy, name));
+                    }
+                    ["button", b, v] => {
+                        if let Some((_, j, _)) = self.pads.last() {
+                            SDL_SetJoystickVirtualButton(*j, b.parse().unwrap_or(0), *v == "1");
+                        }
+                    }
+                    ["axis", a, v] => {
+                        if let Some((_, j, _)) = self.pads.last() {
+                            SDL_SetJoystickVirtualAxis(*j, a.parse().unwrap_or(0), v.parse().unwrap_or(0));
+                        }
+                    }
+                    ["detach"] => {
+                        if let Some((id, j, _)) = self.pads.pop() {
+                            SDL_CloseJoystick(j);
+                            SDL_DetachVirtualJoystick(id);
+                        }
+                    }
+                    _ => log::warn!("test controller: unknown command {msg}"),
+                }
+            }
+        }
+    }
+}

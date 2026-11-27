@@ -1,0 +1,493 @@
+// ZeroPad desktop app: sign in, pick an Xbox, and the controllers on this computer play on it.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Mutex;
+use zeropad_core::titles::{self, TitleInfo};
+use zeropad_core::{Account, AuthState, Console, GssvClient, Quality, Session, SessionEvent, SessionOptions};
+use zeropad_pads::{PadEvent, PadInfo, Pads};
+
+fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("ZEROPAD_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("ZeroPad")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    last_console: Option<String>,
+    auto_connect: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { last_console: None, auto_connect: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct Playing {
+    title_id: String,
+    name: String,
+    image: Option<String>,
+    /// Unix seconds when this game was first seen in this session.
+    since: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+struct Conn {
+    /// "idle", "connecting", "connected"
+    phase: String,
+    console: Option<Console>,
+    status: String,
+    error: Option<String>,
+    connected_after_ms: Option<u64>,
+    video_kbps: u32,
+    audio_kbps: u32,
+    playing: Option<Playing>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Snapshot {
+    auth: AuthState,
+    consoles: Vec<Console>,
+    consoles_error: Option<String>,
+    pads: Vec<PadInfo>,
+    steamless_running: bool,
+    conn: Conn,
+    settings: Settings,
+    mock: bool,
+}
+
+struct Inner {
+    auth: AuthState,
+    consoles: Vec<Console>,
+    consoles_error: Option<String>,
+    pads: Vec<PadInfo>,
+    steamless_running: bool,
+    conn: Conn,
+    settings: Settings,
+    session: Option<Session>,
+    titles: Vec<TitleInfo>,
+}
+
+struct App {
+    account: Arc<Account>,
+    inner: Mutex<Inner>,
+    pads: std::sync::Mutex<Option<Pads>>,
+    last_nav: std::sync::Mutex<Option<(u16, Instant)>>,
+}
+
+type AppState = Arc<App>;
+
+impl App {
+    async fn snapshot(&self) -> Snapshot {
+        let i = self.inner.lock().await;
+        Snapshot {
+            auth: i.auth.clone(),
+            consoles: i.consoles.clone(),
+            consoles_error: i.consoles_error.clone(),
+            pads: i.pads.clone(),
+            steamless_running: i.steamless_running,
+            conn: i.conn.clone(),
+            settings: i.settings.clone(),
+            mock: self.account.is_mock(),
+        }
+    }
+    fn save_settings(s: &Settings) {
+        let _ = std::fs::create_dir_all(data_dir());
+        let _ = std::fs::write(data_dir().join("settings.json"), serde_json::to_string_pretty(s).unwrap_or_default());
+    }
+}
+
+async fn push(app: &AppHandle) {
+    let st: State<'_, AppState> = app.state();
+    let snap = st.snapshot().await;
+    let _ = app.emit("state", snap);
+}
+
+#[tauri::command]
+async fn get_state(st: State<'_, AppState>) -> Result<Snapshot, String> {
+    Ok(st.snapshot().await)
+}
+
+#[derive(Serialize)]
+struct CodeOut {
+    code: String,
+    url: String,
+}
+
+#[tauri::command]
+async fn sign_in(app: AppHandle, st: State<'_, AppState>) -> Result<CodeOut, String> {
+    let code = st.account.start_device_code().await.map_err(|e| format!("Could not reach Microsoft sign-in: {e:#}"))?;
+    let out = CodeOut { code: code.user_code.clone(), url: code.verification_uri.clone() };
+    st.inner.lock().await.auth = AuthState::Waiting { code: out.code.clone(), url: out.url.clone() };
+    push(&app).await;
+    let app2 = app.clone();
+    let st2: AppState = st.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let res = st2.account.finish_device_code(&code).await;
+        {
+            let mut i = st2.inner.lock().await;
+            i.auth = match &res {
+                Ok(gamertag) => AuthState::SignedIn { gamertag: gamertag.clone() },
+                Err(_) => AuthState::SignedOut,
+            };
+        }
+        if let Err(e) = &res {
+            let _ = app2.emit("toast", format!("{e:#}"));
+        }
+        push(&app2).await;
+        if res.is_ok() {
+            load_consoles(&app2, &st2).await;
+        }
+    });
+    Ok(out)
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle, st: State<'_, AppState>) -> Result<(), String> {
+    disconnect_inner(&st).await;
+    st.account.sign_out().await.map_err(|e| e.to_string())?;
+    {
+        let mut i = st.inner.lock().await;
+        i.auth = AuthState::SignedOut;
+        i.consoles.clear();
+    }
+    push(&app).await;
+    Ok(())
+}
+
+async fn load_consoles(app: &AppHandle, st: &AppState) {
+    let res = async {
+        let t = st.account.stream_token().await?;
+        GssvClient::new(t.base_uri, t.token, Quality::Lowest).consoles().await
+    }
+    .await;
+    let auto = {
+        let mut i = st.inner.lock().await;
+        match res {
+            Ok(list) => {
+                i.consoles = list;
+                i.consoles_error = None;
+            }
+            Err(e) => i.consoles_error = Some(format!("{e:#}")),
+        }
+        // Auto-connect to the last console when it's on and nothing is connected yet.
+        let last = i.settings.last_console.clone();
+        let auto_on = i.settings.auto_connect && i.session.is_none();
+        last.filter(|_| auto_on).and_then(|id| i.consoles.iter().find(|c| c.server_id == id && c.power_state == "On").cloned())
+    };
+    push(app).await;
+    if let Some(c) = auto {
+        let _ = connect_inner(app.clone(), st.clone(), c.server_id).await;
+    }
+}
+
+#[tauri::command]
+async fn refresh_consoles(app: AppHandle, st: State<'_, AppState>) -> Result<(), String> {
+    load_consoles(&app, st.inner()).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_auto_connect(app: AppHandle, st: State<'_, AppState>, on: bool) -> Result<(), String> {
+    {
+        let mut i = st.inner.lock().await;
+        i.settings.auto_connect = on;
+        App::save_settings(&i.settings);
+    }
+    push(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn connect(app: AppHandle, st: State<'_, AppState>, server_id: String) -> Result<(), String> {
+    connect_inner(app, st.inner().clone(), server_id).await
+}
+
+async fn connect_inner(app: AppHandle, st: AppState, server_id: String) -> Result<(), String> {
+    disconnect_inner(&st).await;
+    let (session, mut events) = Session::start(st.account.clone(), SessionOptions::controller_only(&server_id));
+    {
+        let mut i = st.inner.lock().await;
+        let console = i.consoles.iter().find(|c| c.server_id == server_id).cloned();
+        i.conn = Conn { phase: "connecting".into(), console, status: "Starting…".into(), ..Default::default() };
+        i.session = Some(session.clone());
+        i.settings.last_console = Some(server_id.clone());
+        App::save_settings(&i.settings);
+    }
+    push(&app).await;
+
+    // Forward events from this session (ignore them once another session replaced it).
+    let st2 = st.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(e) = events.recv().await {
+            let current = {
+                let i = st2.inner.lock().await;
+                i.session.as_ref().map(|s| s.id() == session.id()).unwrap_or(false)
+            };
+            let ended = matches!(e, SessionEvent::Ended { .. });
+            if !current {
+                break;
+            }
+            handle_session_event(&app, &st2, &session, e).await;
+            if ended {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn handle_session_event(app: &AppHandle, st: &AppState, session: &Session, e: SessionEvent) {
+    let mut lookup: Option<String> = None;
+    {
+        let mut i = st.inner.lock().await;
+        match &e {
+            SessionEvent::Status { text } => i.conn.status = text.clone(),
+            SessionEvent::Ready { after_ms } => {
+                i.conn.phase = "connected".into();
+                i.conn.status = "Connected".into();
+                i.conn.connected_after_ms = Some(*after_ms);
+            }
+            SessionEvent::Stats { video_kbps, audio_kbps } => {
+                i.conn.video_kbps = *video_kbps;
+                i.conn.audio_kbps = *audio_kbps;
+            }
+            SessionEvent::Title(t) => {
+                let same = i.conn.playing.as_ref().map(|p| p.title_id == t.title_id).unwrap_or(false);
+                if !same {
+                    let known = i.titles.iter().find(|x| x.title_id == t.title_id).cloned();
+                    i.conn.playing = Some(Playing {
+                        title_id: t.title_id.clone(),
+                        name: known.as_ref().map(|k| k.name.clone()).unwrap_or_default(),
+                        image: known.and_then(|k| k.image),
+                        since: now_secs(),
+                    });
+                    if i.conn.playing.as_ref().map(|p| p.name.is_empty()).unwrap_or(false) {
+                        lookup = Some(t.title_id.clone());
+                    }
+                }
+            }
+            SessionEvent::Rumble(v) => {
+                if let Some(p) = st.pads.lock().unwrap().as_ref() {
+                    p.rumble(*v);
+                }
+                return;
+            }
+            SessionEvent::Ended { reason } => {
+                let was_connected = i.conn.phase == "connected";
+                i.conn.phase = "idle".into();
+                i.conn.error = if reason == "Disconnected" { None } else { Some(reason.clone()) };
+                i.conn.status = if was_connected { "Disconnected".into() } else { "Not connected".into() };
+                i.session = None;
+            }
+        }
+    }
+    let _ = session;
+    if let Some(id) = lookup {
+        let st2 = st.clone();
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let info = match st2.account.web_token().await {
+                Ok(tok) => titles::lookup(&st2.account.titlehub_base(), &tok, &id).await.ok(),
+                Err(_) => None,
+            };
+            let mut i = st2.inner.lock().await;
+            if let Some(p) = i.conn.playing.as_mut().filter(|p| p.title_id == id) {
+                match &info {
+                    Some(t) => {
+                        p.name = t.name.clone();
+                        p.image = t.image.clone();
+                    }
+                    None => p.name = format!("Game {id}"),
+                }
+            }
+            if let Some(t) = info {
+                i.titles.push(t);
+            }
+            drop(i);
+            push(&app2).await;
+        });
+    }
+    push(app).await;
+}
+
+async fn disconnect_inner(st: &AppState) {
+    let s = st.inner.lock().await.session.take();
+    if let Some(s) = s {
+        s.stop().await;
+    }
+    let mut i = st.inner.lock().await;
+    if i.conn.phase != "idle" {
+        i.conn.phase = "idle".into();
+        i.conn.status = "Disconnected".into();
+    }
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle, st: State<'_, AppState>) -> Result<(), String> {
+    disconnect_inner(st.inner()).await;
+    push(&app).await;
+    Ok(())
+}
+
+/// Controller → app, in order on one task (spawning a task per frame could reorder them and leave
+/// a button stuck). While connected, frames go to the Xbox. Otherwise the D-pad / stick and A / B
+/// move around the app (sent as "nav" events and handled with normal focus order).
+async fn pad_loop(app: AppHandle, st: AppState, mut rx: tokio::sync::mpsc::UnboundedReceiver<PadEvent>) {
+    while let Some(e) = rx.recv().await {
+        match e {
+            PadEvent::List { pads, steamless_running } => {
+                {
+                    let mut i = st.inner.lock().await;
+                    i.pads = pads;
+                    i.steamless_running = steamless_running;
+                }
+                push(&app).await;
+            }
+            PadEvent::Frame { slot, frame } => {
+                let session = st.inner.lock().await.session.clone();
+                match session {
+                    Some(s) => s.set_pad(slot as usize, frame).await,
+                    None => {
+                        if let Some(f) = frame {
+                            ui_nav(&app, &st, &f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn ui_nav(app: &AppHandle, st: &AppState, f: &zeropad_core::GamepadFrame) {
+    use zeropad_core::Buttons as B;
+    let b = f.buttons;
+    let mut pressed: u16 = 0;
+    for bit in [B::DPAD_UP, B::DPAD_DOWN, B::DPAD_LEFT, B::DPAD_RIGHT, B::A, B::B] {
+        if b.has(bit) {
+            pressed = bit;
+            break;
+        }
+    }
+    if pressed == 0 {
+        if f.left_y > 0.7 { pressed = B::DPAD_UP } else if f.left_y < -0.7 { pressed = B::DPAD_DOWN }
+        else if f.left_x < -0.7 { pressed = B::DPAD_LEFT } else if f.left_x > 0.7 { pressed = B::DPAD_RIGHT }
+    }
+    let mut last = st.last_nav.lock().unwrap();
+    let fire = match (*last, pressed) {
+        (_, 0) => { *last = None; false }
+        (Some((p, t)), cur) if p == cur => {
+            // Held: repeat after 400 ms, then every 120 ms (not for A/B).
+            let held = t.elapsed().as_millis();
+            if cur != B::A && cur != B::B && held > 400 { *last = Some((cur, Instant::now() - std::time::Duration::from_millis(280))); true } else { false }
+        }
+        (_, cur) => { *last = Some((cur, Instant::now())); true }
+    };
+    if fire {
+        let name = match pressed {
+            x if x == B::DPAD_UP => "up",
+            x if x == B::DPAD_DOWN => "down",
+            x if x == B::DPAD_LEFT => "left",
+            x if x == B::DPAD_RIGHT => "right",
+            x if x == B::A => "ok",
+            _ => "back",
+        };
+        let _ = app.emit("nav", name);
+    }
+}
+
+#[tauri::command]
+async fn open_link(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !(url.starts_with("https://www.microsoft.com/") || url.starts_with("https://microsoft.com/") || url.starts_with("https://github.com/MightyX3N/")) {
+        return Err("not allowed".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,webrtc=warn,rtc=warn,rtc_ice=warn")).init();
+    let settings: Settings = std::fs::read_to_string(data_dir().join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let account = Arc::new(Account::load(data_dir().join("signin.json")));
+    let state: AppState = Arc::new(App {
+        account,
+        inner: Mutex::new(Inner {
+            auth: AuthState::SignedOut,
+            consoles: vec![],
+            consoles_error: None,
+            pads: vec![],
+            steamless_running: false,
+            conn: Conn { phase: "idle".into(), status: "Not connected".into(), ..Default::default() },
+            settings,
+            session: None,
+            titles: vec![],
+        }),
+        pads: std::sync::Mutex::new(None),
+        last_nav: std::sync::Mutex::new(None),
+    });
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(state.clone())
+        .invoke_handler(tauri::generate_handler![get_state, sign_in, sign_out, refresh_consoles, set_auto_connect, connect, disconnect, open_link])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            // Controllers.
+            let (pad_tx, pad_rx) = tokio::sync::mpsc::unbounded_channel();
+            tauri::async_runtime::spawn(pad_loop(handle.clone(), state.clone(), pad_rx));
+            match Pads::start(move |e| { let _ = pad_tx.send(e); }) {
+                Ok(p) => *state.pads.lock().unwrap() = Some(p),
+                Err(e) => log::error!("controllers unavailable: {e}"),
+            }
+            // Saved sign-in → consoles → auto-connect.
+            let st = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let auth = if st.account.has_saved_sign_in().await { st.account.state().await } else { AuthState::SignedOut };
+                let signed_in = matches!(auth, AuthState::SignedIn { .. });
+                st.inner.lock().await.auth = auth;
+                push(&handle).await;
+                if signed_in {
+                    load_consoles(&handle, &st).await;
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // End the Xbox session before the app goes away, so the console is free right away.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle().clone();
+                let st: AppState = app.state::<AppState>().inner().clone();
+                let busy = st.inner.try_lock().map(|i| i.session.is_some()).unwrap_or(true);
+                if busy {
+                    api.prevent_close();
+                    tauri::async_runtime::spawn(async move {
+                        disconnect_inner(&st).await;
+                        app.exit(0);
+                    });
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building ZeroPad")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                let st: AppState = app.state::<AppState>().inner().clone();
+                tauri::async_runtime::block_on(async move { disconnect_inner(&st).await });
+            }
+        });
+}
