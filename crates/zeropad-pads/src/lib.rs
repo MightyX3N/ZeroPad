@@ -379,7 +379,7 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
                 }
                 Command::TestHaptic(id, touchpad, gain) => {
                     if let Some(o) = open.iter_mut().find(|o| o.id == id) {
-                        play(o, Haptic::Click { pad: touchpad, gain_db: gain }, watching, on_event);
+                        play(o, Haptic::Click { pad: touchpad, gain_db: gain.saturating_add(keybinds::CLICK_DB) }, watching, on_event);
                     }
                 }
                 Command::Rumble(v) => {

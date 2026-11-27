@@ -161,6 +161,13 @@ def keybinds(d):
     time.sleep(0.3)
     check(mock_report()['maxRightStickX'] > 10000, f"swiping right moves the right stick right ({mock_report()['maxRightStickX']})")
     check(js(d, 'return window.__flashes') > flashes, 'ticks played while swiping')
+    flashes = js(d, 'return window.__flashes')
+    for i in range(40):  # thumb resting on the pad: tiny sensor jitter only
+        sock.sendto(f'touch 1 1 {0.785 + (0.0015 if i % 2 else -0.0015):.4f} 0.5'.encode(), ('127.0.0.1', PAD_PORT))
+        time.sleep(0.01)
+    time.sleep(0.3)
+    check(js(d, 'return window.__flashes') == flashes, f"a resting thumb does not vibrate ({js(d, 'return window.__flashes') - flashes} extra)")
+    check('Game dead zone fix' in text(d) and 'trackball' in text(d), 'dead zone fix and trackball settings shown')
     pad('touch 1 0 0.8 0.5')
 
     print('Gyro: aim with the right stick while the thumb rests on it')
@@ -371,7 +378,9 @@ def main():
         deleted_before = mock_report()['deleted']
         # Close the window like a user (the window manager's close button).
         subprocess.run(['wmctrl', '-c', 'ZeroPad'], env={**os.environ, 'DISPLAY': ':99'})
-        time.sleep(2.5)
+        end = time.time() + 8
+        while time.time() < end and mock_report()['deleted'] != deleted_before + 1:
+            time.sleep(0.2)
         check(mock_report()['deleted'] == deleted_before + 1, 'closing the window ends the session on the Xbox')
     finally:
         try:

@@ -62,8 +62,8 @@ const MODES = [
 ]
 const MODE_HELP = {
   off: 'The touchpad does nothing. Its press and touch can still be bound under Buttons.',
-  'stick-swipe': 'Swiping moves a stick, like a camera control: the faster you swipe, the further it turns. Lift your finger to stop.',
-  'stick-position': 'Where your finger is, is where the stick is. The middle is the stick at rest.',
+  'stick-swipe': 'The camera follows your finger like a laptop touchpad: the faster you swipe, the faster it turns, and it stops when your finger stops.',
+  'stick-position': 'Where your finger is, is where the stick is. The middle is the stick at rest; it reaches full a little before the edge.',
   'd-pad': 'The top, bottom, left and right of the touchpad are the D-pad.',
   'four-buttons': 'The top, bottom, left and right of the touchpad are four buttons you choose.',
   'two-buttons': 'The left and right halves of the touchpad are two buttons you choose.',
@@ -146,7 +146,10 @@ function viewKeys() {
           ${seg('mode' + n, MODES, c.mode, 'k-tp', `data-pad="${n}" data-f="mode"`)}
           ${c.mode.startsWith('stick') ? `
             <div class="field"><span class="lbl">Moves</span><div class="ctl">${seg('stick' + n, [['left', 'Left stick'], ['right', 'Right stick']], c.stick, 'k-tp', `data-pad="${n}" data-f="stick"`)}</div></div>
-            <div class="field"><span class="lbl">Sensitivity</span><div class="ctl">${range('tsens' + n, 'k-tp-range', c.sensitivity, 0.2, 3, 0.1, c.sensitivity.toFixed(1) + '×', `data-pad="${n}" data-f="sensitivity"`)}</div></div>` : ''}
+            <div class="field"><span class="lbl">Sensitivity</span><div class="ctl">${range('tsens' + n, 'k-tp-range', c.sensitivity, 0.2, 3, 0.1, c.sensitivity.toFixed(1) + '×', `data-pad="${n}" data-f="sensitivity"`)}</div></div>
+            <div class="field"><span class="lbl">Game dead zone fix</span><div class="ctl">${range('tadz' + n, 'k-tp-range', c.anti_deadzone, 0, 0.6, 0.01, Math.round(c.anti_deadzone * 100) + '%', `data-pad="${n}" data-f="anti_deadzone"`)}</div></div>
+            <p class="muted small" style="margin:0">Games ignore small stick movements. This makes small finger movements count. Raise it if small movements do nothing; lower it if the camera jumps.</p>
+            ${c.mode === 'stick-swipe' ? check('trk' + n, 'k-tp-check', c.trackball, 'Keep turning after a quick swipe, then slow down (trackball)', `data-pad="${n}" data-f="trackball"`) : ''}` : ''}
           ${['d-pad', 'four-buttons', 'two-buttons'].includes(c.mode) ? check('req' + n, 'k-tp-check', c.require_click, 'Only when pressed down (touching alone does nothing)', `data-pad="${n}" data-f="require_click"`) : ''}
           ${dirs.map(([d, l]) => `<div class="field"><span class="lbl">${l}</span><div class="ctl"><button class="btn small" data-key="tb${n}${d}" data-act="k-tp-bind" data-pad="${n}" data-f="${d}">${esc(XNAME[c[d]] || c[d])}</button></div></div>`).join('')}
           ${haptics ? check('hap' + n, 'k-tp-check', c.haptics, 'Haptics: feel a click when pressing, ticks when moving', `data-pad="${n}" data-f="haptics"`) : ''}
@@ -414,5 +417,5 @@ document.addEventListener('input', (ev) => {
   if (!out) return
   const v = Number(t.value)
   const k = t.dataset.key
-  out.textContent = k === 'gain' ? gainText(v) : (k === 'dz' || k === 'gadz') ? Math.round(v * 100) + '%' : k === 'gsens' ? v.toFixed(2) : v.toFixed(1) + '×'
+  out.textContent = k === 'gain' ? gainText(v) : (k === 'dz' || k === 'gadz' || k.startsWith('tadz')) ? Math.round(v * 100) + '%' : k === 'gsens' ? v.toFixed(2) : v.toFixed(1) + '×'
 })

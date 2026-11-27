@@ -176,6 +176,10 @@ pub struct TouchpadConfig {
     pub right: XboxButton,
     /// Ticks while moving and a click when pressed, like Steam (Steam Controller).
     pub haptics: bool,
+    /// Stick modes: lifts small movements past the game's own stick dead zone (0..0.6).
+    pub anti_deadzone: f32,
+    /// Camera swipe: a quick swipe keeps turning after lifting the finger and slows down.
+    pub trackball: bool,
 }
 
 impl Default for TouchpadConfig {
@@ -190,6 +194,8 @@ impl Default for TouchpadConfig {
             left: XboxButton::DPadLeft,
             right: XboxButton::DPadRight,
             haptics: true,
+            anti_deadzone: 0.4,
+            trackball: true,
         }
     }
 }
@@ -303,6 +309,7 @@ impl Profile {
         self.haptic_gain_db = self.haptic_gain_db.clamp(-12, 6);
         for t in self.touchpads.iter_mut() {
             t.sensitivity = t.sensitivity.clamp(0.1, 5.0);
+            t.anti_deadzone = t.anti_deadzone.clamp(0.0, 0.6);
         }
         self.buttons.retain(|i, x| *x != i.default_binding());
     }
@@ -326,11 +333,36 @@ pub struct Mapper {
     swipe_target: [(f32, f32); 2],
     swipe_from: [Option<Touch>; 2],
     since_move: [f32; 2],
-    travelled: [f32; 2],
+    /// Recent finger speed (pad widths per second), for the trackball flick.
+    vel_avg: [(f32, f32); 2],
+    /// Trackball: speed still rolling after the finger left (pad widths per second).
+    momentum: [(f32, f32); 2],
+    tick_anchor: [Option<Touch>; 2],
+    dir: [Option<usize>; 2],
     pub gyro_active: bool,
 }
 
-const TICK_DISTANCE: f32 = 0.06;
+/// Finger travel (in touchpad widths) between movement ticks.
+const TICK_DISTANCE: f32 = 0.07;
+/// Haptic strengths in dB on top of the profile's strength. The click matches SteamlessController's
+/// trackpad click (+9 dB click command plus a 5 ms pulse); ticks are kept light.
+pub const CLICK_DB: i8 = 9;
+const RELEASE_DB: i8 = -6;
+const MOVE_TICK_DB: i8 = -10;
+const AREA_TICK_DB: i8 = -4;
+/// Camera swipe, as DS4Windows' "mouse-like joystick" touchpad mode: the stick is pushed fully
+/// when the finger moves at about one touchpad width per second (8 touchpad units per 4 ms report
+/// on a 1920-wide DualShock 4 touchpad), and stops when the finger stops.
+const SWIPE_FULL_SPEED: f32 = 1.0;
+/// Movement smaller than this (touchpad widths) is sensor jitter, not a swipe.
+const SWIPE_JITTER: f32 = 0.004;
+/// No new position for this long = the finger stopped.
+const SWIPE_STILL_SECS: f32 = 0.04;
+/// Trackball slow-down in pad widths per second², like DS4Windows' default friction.
+const TRACKBALL_FRICTION: f32 = 1.5;
+/// Stick position: centre zone and the distance from the centre that is full stick (0..1).
+const POSITION_CENTRE: f32 = 0.08;
+const POSITION_FULL: f32 = 0.85;
 
 fn apply_deadzone(x: f32, y: f32, dz: f32) -> (f32, f32) {
     let m = (x * x + y * y).sqrt();
@@ -361,19 +393,109 @@ fn add_stick(f: &mut GamepadFrame, stick: Stick, x: f32, y: f32) {
     }
 }
 
-/// Which of up/down/left/right (0..3) a touch point is in, or None near the centre.
-fn direction(t: Touch) -> Option<usize> {
+/// Which of up/down/left/right (0..3) a touch point is in, or None near the centre. Staying in
+/// the current area until the finger is clearly in another one.
+fn direction(t: Touch, current: Option<usize>) -> Option<usize> {
     let (dx, dy) = (t.x - 0.5, 0.5 - t.y);
-    if dx * dx + dy * dy < 0.2 * 0.2 {
+    let r = (dx * dx + dy * dy).sqrt();
+    let centre = if current.is_some() { 0.16 } else { 0.2 };
+    if r < centre {
         return None;
     }
-    Some(if dy.abs() > dx.abs() { if dy > 0.0 { 0 } else { 1 } } else if dx < 0.0 { 2 } else { 3 })
+    let raw = if dy.abs() > dx.abs() { if dy > 0.0 { 0 } else { 1 } } else if dx < 0.0 { 2 } else { 3 };
+    match current {
+        Some(c) if c != raw && (dy.abs() - dx.abs()).abs() < 0.06 => Some(c),
+        _ => Some(raw),
+    }
+}
+
+/// A stick output of length `out` (0..1) in the direction of (dx, dy), lifted past the game's dead
+/// zone by `adz`. Like a real stick, corners still reach full on both axes.
+fn radial_out(dx: f32, dy: f32, out: f32, adz: f32) -> (f32, f32) {
+    let m = (dx * dx + dy * dy).sqrt();
+    if out <= 1e-4 || m <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let len = adz + (1.0 - adz) * out.min(1.0);
+    // Stretch towards the square so diagonals reach full like on an Xbox stick.
+    let (ux, uy) = (dx / m, dy / m);
+    let stretch = 1.0 / ux.abs().max(uy.abs()).max(1e-6);
+    let k = (len * stretch.min(1.0 + (stretch - 1.0) * len)).max(len);
+    ((ux * k).clamp(-1.0, 1.0), (uy * k).clamp(-1.0, 1.0))
 }
 
 impl Mapper {
     /// Inputs pressed in the last mapped state (touch and full trigger pulls included).
     pub fn pressed(&self) -> InputSet {
         self.prev_pressed
+    }
+
+    /// Camera swipe: the speed of the finger becomes the stick, so the camera follows the finger
+    /// like a laptop touchpad and stops when the finger stops. With the trackball option, a quick
+    /// swipe keeps turning after lifting and slows down.
+    fn swipe(&mut self, pad: usize, touch: Option<Touch>, dt: f32, cfg: &TouchpadConfig) -> (f32, f32) {
+        let full = SWIPE_FULL_SPEED / cfg.sensitivity.max(0.05);
+        match touch {
+            None => {
+                if self.swipe_from[pad].is_some() {
+                    // Finger lifted: start rolling with its recent speed (trackball), or stop.
+                    self.momentum[pad] = if cfg.trackball { self.vel_avg[pad] } else { (0.0, 0.0) };
+                    let (mx, my) = self.momentum[pad];
+                    if (mx * mx + my * my).sqrt() < full * 0.15 {
+                        self.momentum[pad] = (0.0, 0.0);
+                    }
+                }
+                self.swipe[pad] = (0.0, 0.0);
+                self.swipe_target[pad] = (0.0, 0.0);
+                self.swipe_from[pad] = None;
+                self.vel_avg[pad] = (0.0, 0.0);
+                let (mx, my) = self.momentum[pad];
+                let m = (mx * mx + my * my).sqrt();
+                if m <= 0.0 {
+                    return (0.0, 0.0);
+                }
+                let nm = (m - TRACKBALL_FRICTION * dt).max(0.0);
+                self.momentum[pad] = (mx / m * nm, my / m * nm);
+                radial_out(mx, my, (nm / full).min(1.0), cfg.anti_deadzone)
+            }
+            Some(t) => {
+                self.momentum[pad] = (0.0, 0.0); // touching stops a rolling trackball
+                self.since_move[pad] += dt;
+                match self.swipe_from[pad] {
+                    None => {
+                        self.swipe_from[pad] = Some(t);
+                        self.since_move[pad] = 0.0;
+                    }
+                    Some(from) => {
+                        let (ddx, ddy) = (t.x - from.x, from.y - t.y);
+                        if (ddx * ddx + ddy * ddy).sqrt() >= SWIPE_JITTER {
+                            let secs = self.since_move[pad].max(0.002);
+                            self.swipe_target[pad] = (ddx / secs, ddy / secs);
+                            self.swipe_from[pad] = Some(t);
+                            self.since_move[pad] = 0.0;
+                        } else if self.since_move[pad] > SWIPE_STILL_SECS {
+                            self.swipe_target[pad] = (0.0, 0.0);
+                        }
+                    }
+                }
+                // Smooth a little between touch reports; also keep the recent speed for a flick.
+                let a = 1.0 - (-dt / 0.010).exp();
+                let (tx, ty) = self.swipe_target[pad];
+                let s = &mut self.swipe[pad];
+                s.0 += (tx - s.0) * a;
+                s.1 += (ty - s.1) * a;
+                let b = 1.0 - (-dt / 0.030).exp();
+                let v = &mut self.vel_avg[pad];
+                v.0 += (tx - v.0) * b;
+                v.1 += (ty - v.1) * b;
+                let (sx, sy) = self.swipe[pad];
+                let m = (sx * sx + sy * sy).sqrt();
+                if m < full * 0.02 {
+                    return (0.0, 0.0);
+                }
+                radial_out(sx, sy, (m / full).min(1.0), cfg.anti_deadzone)
+            }
+        }
     }
 
     pub fn map(&mut self, raw: &RawState, p: &Profile, haptics_supported: bool) -> (GamepadFrame, Vec<Haptic>) {
@@ -411,29 +533,39 @@ impl Mapper {
             let clicked = pressed.has(click_input);
             let was_clicked = self.prev_pressed.has(click_input);
             let touch = raw.touch[pad];
-            let prev = self.prev_touch[pad];
+            let pad_u8 = pad as u8;
+            let gain = p.haptic_gain_db;
 
-            // Haptics: a click when pressed down; ticks while the finger moves in stick modes, and
-            // when sliding into another direction in D-pad / button modes.
+            // Which area the finger is in (D-pad / button modes), with a little hysteresis so a
+            // finger resting on a border doesn't flip between two directions.
+            let dir = touch.and_then(|t| direction(t, self.dir[pad]));
+            let dir_changed = dir.is_some() && self.dir[pad].is_some() && dir != self.dir[pad];
+            self.dir[pad] = dir;
+
+            // Haptics, like Steam: a strong click when the touchpad is pressed down and a light one
+            // when let go; ticks while the finger travels in stick modes and when it slides into
+            // another area in D-pad / button modes. Measured from the last tick's spot, so a
+            // finger held still (with the sensor's small jitter) never ticks.
             if haptics_supported && cfg.haptics {
                 if clicked && !was_clicked {
-                    haptics.push(Haptic::Click { pad: pad as u8, gain_db: p.haptic_gain_db });
+                    haptics.push(Haptic::Click { pad: pad_u8, gain_db: gain.saturating_add(CLICK_DB) });
+                } else if !clicked && was_clicked {
+                    haptics.push(Haptic::Tick { pad: pad_u8, gain_db: gain.saturating_add(RELEASE_DB) });
                 }
-                if let (Some(t), Some(pt)) = (touch, prev) {
-                    if matches!(cfg.mode, TouchpadMode::StickPosition | TouchpadMode::StickSwipe) {
-                        self.travelled[pad] += ((t.x - pt.x).powi(2) + (t.y - pt.y).powi(2)).sqrt();
-                        if self.travelled[pad] >= TICK_DISTANCE {
-                            self.travelled[pad] = 0.0;
-                            haptics.push(Haptic::Tick { pad: pad as u8, gain_db: p.haptic_gain_db.saturating_sub(6) });
+                match touch {
+                    Some(t) => {
+                        let anchor = *self.tick_anchor[pad].get_or_insert(t);
+                        if matches!(cfg.mode, TouchpadMode::StickPosition | TouchpadMode::StickSwipe) {
+                            if ((t.x - anchor.x).powi(2) + (t.y - anchor.y).powi(2)).sqrt() >= TICK_DISTANCE {
+                                self.tick_anchor[pad] = Some(t);
+                                haptics.push(Haptic::Tick { pad: pad_u8, gain_db: gain.saturating_add(MOVE_TICK_DB) });
+                            }
+                        }
+                        if dir_changed && matches!(cfg.mode, TouchpadMode::DPad | TouchpadMode::FourButtons) {
+                            haptics.push(Haptic::Tick { pad: pad_u8, gain_db: gain.saturating_add(AREA_TICK_DB) });
                         }
                     }
-                    if let (Some(a), Some(b)) = (direction(pt), direction(t)) {
-                        if a != b && matches!(cfg.mode, TouchpadMode::DPad | TouchpadMode::FourButtons) {
-                            haptics.push(Haptic::Tick { pad: pad as u8, gain_db: p.haptic_gain_db.saturating_sub(3) });
-                        }
-                    }
-                } else {
-                    self.travelled[pad] = 0.0;
+                    None => self.tick_anchor[pad] = None,
                 }
             }
 
@@ -441,63 +573,33 @@ impl Mapper {
                 TouchpadMode::Off => {}
                 TouchpadMode::StickPosition => {
                     if let Some(t) = touch {
-                        let x = ((t.x - 0.5) * 2.0 * cfg.sensitivity).clamp(-1.0, 1.0);
-                        let y = ((0.5 - t.y) * 2.0 * cfg.sensitivity).clamp(-1.0, 1.0);
+                        // Centre of the touchpad = stick at rest. A small centre zone keeps a resting
+                        // thumb still, the stick reaches full a bit before the edge (edges are hard
+                        // to reach), and the game dead zone fix makes small movements count.
+                        let (dx, dy) = ((t.x - 0.5) * 2.0, (0.5 - t.y) * 2.0);
+                        let m = (dx * dx + dy * dy).sqrt();
+                        let out = if m < POSITION_CENTRE {
+                            0.0
+                        } else {
+                            ((m - POSITION_CENTRE) / (POSITION_FULL - POSITION_CENTRE) * cfg.sensitivity).min(1.0)
+                        };
+                        let (x, y) = radial_out(dx, dy, out, cfg.anti_deadzone);
                         add_stick(&mut f, cfg.stick, x, y);
                     }
                 }
                 TouchpadMode::StickSwipe => {
-                    // Speed of the finger → stick. Touch reports come less often than we read, so
-                    // measure between real position changes, and stop when the finger stays still.
-                    match touch {
-                        None => {
-                            self.swipe[pad] = (0.0, 0.0);
-                            self.swipe_target[pad] = (0.0, 0.0);
-                            self.swipe_from[pad] = None;
-                        }
-                        Some(t) => {
-                            self.since_move[pad] += raw.dt;
-                            match self.swipe_from[pad] {
-                                None => {
-                                    self.swipe_from[pad] = Some(t);
-                                    self.since_move[pad] = 0.0;
-                                }
-                                Some(from) if from != t && self.since_move[pad] > 0.0 => {
-                                    let dt = self.since_move[pad].max(0.002);
-                                    // 3 pad widths per second ≈ full stick at sensitivity 1.
-                                    let vx = (t.x - from.x) / dt / 3.0 * cfg.sensitivity;
-                                    let vy = (from.y - t.y) / dt / 3.0 * cfg.sensitivity;
-                                    self.swipe_target[pad] = (vx.clamp(-1.0, 1.0), vy.clamp(-1.0, 1.0));
-                                    self.swipe_from[pad] = Some(t);
-                                    self.since_move[pad] = 0.0;
-                                }
-                                Some(_) if self.since_move[pad] > 0.04 => self.swipe_target[pad] = (0.0, 0.0),
-                                Some(_) => {}
-                            }
-                            // Smooth a little so the stick doesn't jitter between touch reports.
-                            let a = 1.0 - (-raw.dt / 0.012).exp();
-                            let (tx, ty) = self.swipe_target[pad];
-                            let s = &mut self.swipe[pad];
-                            s.0 += (tx - s.0) * a;
-                            s.1 += (ty - s.1) * a;
-                            if s.0.abs() < 0.01 { s.0 = 0.0 }
-                            if s.1.abs() < 0.01 { s.1 = 0.0 }
-                        }
-                    }
-                    let (x, y) = self.swipe[pad];
+                    let (x, y) = self.swipe(pad, touch, raw.dt, cfg);
                     add_stick(&mut f, cfg.stick, x, y);
                 }
                 TouchpadMode::DPad | TouchpadMode::FourButtons => {
-                    if let Some(t) = touch {
+                    if let Some(d) = dir {
                         if !cfg.require_click || clicked {
-                            if let Some(d) = direction(t) {
-                                let b = if cfg.mode == TouchpadMode::DPad {
-                                    [XboxButton::DPadUp, XboxButton::DPadDown, XboxButton::DPadLeft, XboxButton::DPadRight][d]
-                                } else {
-                                    [cfg.up, cfg.down, cfg.left, cfg.right][d]
-                                };
-                                b.press(&mut f);
-                            }
+                            let b = if cfg.mode == TouchpadMode::DPad {
+                                [XboxButton::DPadUp, XboxButton::DPadDown, XboxButton::DPadLeft, XboxButton::DPadRight][d]
+                            } else {
+                                [cfg.up, cfg.down, cfg.left, cfg.right][d]
+                            };
+                            b.press(&mut f);
                         }
                     }
                 }
@@ -651,15 +753,15 @@ mod tests {
         r.pressed.set(Input::Touchpad1Click, true);
         let (f, h) = m.map(&r, &p, true);
         assert!(f.buttons.has(Buttons::DPAD_UP));
-        assert_eq!(h, vec![Haptic::Click { pad: 0, gain_db: 0 }], "a click is felt when pressing down");
+        assert_eq!(h, vec![Haptic::Click { pad: 0, gain_db: CLICK_DB }], "a strong click is felt when pressing down");
         r.touch[0] = Some(Touch { x: 0.95, y: 0.5 });
         let (f, h) = m.map(&r, &p, true);
         assert!(f.buttons.has(Buttons::DPAD_RIGHT));
         assert!(matches!(h[..], [Haptic::Tick { pad: 0, .. }]), "a tick when sliding to another direction");
+        r.pressed.set(Input::Touchpad1Click, false);
+        assert!(matches!(m.map(&r, &p, true).1[..], [Haptic::Tick { pad: 0, .. }]), "a light click when letting go");
         // No haptics when the profile turns them off, or the controller has none.
         p.touchpads[0].haptics = false;
-        r.pressed.set(Input::Touchpad1Click, false);
-        m.map(&r, &p, true);
         r.pressed.set(Input::Touchpad1Click, true);
         assert!(m.map(&r, &p, true).1.is_empty());
         p.touchpads[0].haptics = true;
@@ -669,36 +771,73 @@ mod tests {
         assert!(m.map(&r, &p, false).1.is_empty());
     }
 
+    /// A thumb held still still wobbles a little on the sensor: no ticks, no movement.
+    #[test]
+    fn resting_finger_does_not_buzz_or_move() {
+        let mut p = Profile::default();
+        let mut r = raw();
+        for mode in [TouchpadMode::StickSwipe, TouchpadMode::StickPosition, TouchpadMode::DPad] {
+            p.touchpads[1].mode = mode;
+            let mut m = Mapper::default();
+            let mut haptics = 0;
+            let mut max_x = 0.0f32;
+            for i in 0..500 {
+                // Sensor jitter (±0.15 % of the pad, 100 raw units) around a spot on the diagonal
+                // border between "up" and "right".
+                let j = if i % 2 == 0 { 0.0015 } else { -0.0015 };
+                r.touch[1] = Some(Touch { x: 0.75 + j, y: 0.25 - j * 0.5 });
+                let (f, h) = m.map(&r, &p, true);
+                haptics += h.len();
+                if i > 10 && mode == TouchpadMode::StickSwipe {
+                    max_x = max_x.max(f.right_x.abs());
+                }
+            }
+            assert_eq!(haptics, 0, "{mode:?}: resting finger must not vibrate");
+            assert_eq!(max_x, 0.0, "{mode:?}: resting finger must not turn the camera");
+        }
+    }
+
     #[test]
     fn touchpad_swipe_moves_stick_and_stops_on_lift() {
         let mut p = Profile::default();
         p.touchpads[1].mode = TouchpadMode::StickSwipe;
         p.touchpads[1].stick = Stick::Right;
+        p.touchpads[1].trackball = false;
         let mut m = Mapper::default();
         let mut r = raw();
+        // A normal swipe, half a touchpad width per second: the camera turns at more than half speed.
         let mut ticks = 0;
-        for i in 0..20 {
-            r.touch[1] = Some(Touch { x: 0.3 + i as f32 * 0.01, y: 0.5 }); // 0.01 per 4 ms = 2.5 widths/s
+        let mut x = 0.2;
+        for i in 0..100 {
+            x += 0.5 * r.dt;
+            r.touch[1] = Some(Touch { x, y: 0.5 });
             let (f, h) = m.map(&r, &p, true);
             ticks += h.len();
-            if i > 8 {
+            if i > 10 {
                 assert!(f.right_x > 0.6, "swiping right turns right: {}", f.right_x);
                 assert!(f.right_y.abs() < 0.05);
             }
         }
         assert!(ticks >= 2, "ticks while swiping, like Steam");
-        // Finger stays down but stops moving → stick returns to centre.
-        for _ in 0..30 {
+        // A slow swipe still turns (past the game's dead zone).
+        for _ in 0..50 {
+            x -= 0.15 * r.dt;
+            r.touch[1] = Some(Touch { x, y: 0.5 });
+            m.map(&r, &p, true);
+        }
+        let slow = m.map(&r, &p, true).0.right_x;
+        assert!(slow < -0.4, "slow swipe still moves: {slow}");
+        // Finger stays down but stops moving → stick returns to centre quickly.
+        for _ in 0..15 {
             m.map(&r, &p, true);
         }
         assert_eq!(m.map(&r, &p, true).0.right_x, 0.0, "holding still stops turning");
-        // Touch reports only every 8 ms while we read every 2 ms: still a steady turn.
+        // Touch reports only every 8 ms while we read every 2 ms: a steady turn, no dropouts.
         r.dt = 0.002;
-        let mut x = 0.2;
         let mut min_after_start = 1.0f32;
         for i in 0..80 {
             if i % 4 == 0 {
-                x += 0.01;
+                x += 0.006;
                 r.touch[1] = Some(Touch { x, y: 0.5 });
             }
             let rx = m.map(&r, &p, true).0.right_x;
@@ -706,10 +845,44 @@ mod tests {
                 min_after_start = min_after_start.min(rx);
             }
         }
-        assert!(min_after_start > 0.25, "no dropouts between touch reports: {min_after_start}");
+        assert!(min_after_start > 0.6, "no dropouts between touch reports: {min_after_start}");
         r.touch[1] = None;
-        let (f, _) = m.map(&r, &p, true);
-        assert_eq!(f.right_x, 0.0, "lifting the finger stops");
+        assert_eq!(m.map(&r, &p, true).0.right_x, 0.0, "lifting the finger stops (trackball off)");
+    }
+
+    #[test]
+    fn trackball_keeps_rolling_after_a_flick_then_stops() {
+        let mut p = Profile::default();
+        p.touchpads[1].mode = TouchpadMode::StickSwipe;
+        let mut m = Mapper::default();
+        let mut r = raw();
+        let mut x = 0.1;
+        for _ in 0..25 {
+            x += 1.5 * r.dt; // a quick flick
+            r.touch[1] = Some(Touch { x, y: 0.5 });
+            m.map(&r, &p, false);
+        }
+        r.touch[1] = None;
+        let just_after = m.map(&r, &p, false).0.right_x;
+        assert!(just_after > 0.8, "still turning right after lifting: {just_after}");
+        let mut t = 0.0;
+        while m.map(&r, &p, false).0.right_x > 0.0 {
+            t += r.dt;
+            assert!(t < 2.0, "trackball must slow down and stop");
+        }
+        assert!(t > 0.3, "rolls for a moment: {t}");
+        // Touching again stops it at once.
+        for _ in 0..25 {
+            x -= 1.5 * r.dt;
+            r.touch[1] = Some(Touch { x, y: 0.5 });
+            m.map(&r, &p, false);
+        }
+        r.touch[1] = None;
+        m.map(&r, &p, false);
+        r.touch[1] = Some(Touch { x, y: 0.5 });
+        m.map(&r, &p, false);
+        m.map(&r, &p, false);
+        assert_eq!(m.map(&r, &p, false).0.right_x, 0.0);
     }
 
     #[test]
@@ -719,9 +892,17 @@ mod tests {
         p.touchpads[0].stick = Stick::Left;
         let mut m = Mapper::default();
         let mut r = raw();
+        r.touch[0] = Some(Touch { x: 0.5, y: 0.5 });
+        assert_eq!(m.map(&r, &p, false).0.left_x, 0.0, "centre is rest");
+        // A little right of centre already moves past the game's dead zone (no edge needed).
+        r.touch[0] = Some(Touch { x: 0.6, y: 0.5 });
+        let small = m.map(&r, &p, false).0.left_x;
+        assert!(small > 0.4 && small < 0.6, "small move counts: {small}");
+        r.touch[0] = Some(Touch { x: 0.95, y: 0.5 });
+        assert!(m.map(&r, &p, false).0.left_x > 0.99, "full before the very edge");
         r.touch[0] = Some(Touch { x: 1.0, y: 0.0 });
         let (f, _) = m.map(&r, &p, false);
-        assert_eq!((f.left_x, f.left_y), (1.0, 1.0));
+        assert!(f.left_x > 0.99 && f.left_y > 0.99, "corner reaches full on both axes: {} {}", f.left_x, f.left_y);
         p.touchpads[0].mode = TouchpadMode::TwoButtons;
         p.touchpads[0].require_click = false;
         p.touchpads[0].left = XboxButton::View;
