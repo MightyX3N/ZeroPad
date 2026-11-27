@@ -1,0 +1,24 @@
+{
+  "name": "zeropad-protocol-test",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ZeroPad step 1: a small test that connects to an Xbox over Remote Play and answers the open protocol questions.",
+  "license": "MIT",
+  "scripts": {
+    "build:web": "bun build src/web/app.ts --outfile build/app.js --target browser --minify",
+    "start": "bun run build:web && bun run src/server.ts",
+    "mock": "bun run mock/mock-xbox.ts",
+    "test:e2e": "bun run build:web && bun run scripts/e2e.ts",
+    "dist": "bash scripts/dist.sh"
+  },
+  "dependencies": {
+    "uuid": "^11.1.0",
+    "xal-node": "1.1.5"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.5",
+    "puppeteer-core": "^24.0.0",
+    "typescript": "^7.0.2",
+    "werift": "^0.22.2"
+  }
+}

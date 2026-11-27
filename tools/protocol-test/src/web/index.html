@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZeroPad — protocol test</title>
+<style>
+  :root { --bg:#0E1013; --card:#171A1F; --line:#262A31; --line2:#3A3F48; --text:#EDEFF2; --muted:#9BA3AE; --accent:#4FE3B5; --bad:#FF8A7A; --warn:#F5C66B; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 16px clamp(16px, 4vw, 40px); border-bottom: 1px solid var(--line); }
+  .logo { font-weight: 700; font-size: 22px; letter-spacing: -0.02em; }
+  .logo span { color: var(--accent); }
+  .sub { color: var(--muted); flex: 1 1 auto; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--accent); } .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+  main { max-width: 1200px; margin: 0 auto; padding: clamp(16px, 4vw, 40px); display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 20px; align-items: start; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: clamp(16px, 3vw, 24px); min-width: 0; }
+  section.wide { grid-column: 1 / -1; }
+  h2 { margin: 0 0 4px; font-size: 19px; display: flex; align-items: center; gap: 10px; }
+  h2 .n { width: 28px; height: 28px; border-radius: 8px; background: #262A31; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; flex: none; }
+  h2 .n.done { background: var(--accent); color: var(--bg); }
+  .hint { color: var(--muted); font-size: 14px; margin: 0 0 14px; }
+  button, .btn { font: inherit; min-height: 44px; padding: 0 18px; border-radius: 12px; border: 1px solid var(--line2); background: transparent; color: var(--text); font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
+  button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, a:focus-visible, select:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .code { font: 700 clamp(28px, 6vw, 40px)/1.1 ui-monospace, Consolas, monospace; letter-spacing: .12em; color: var(--accent); margin: 8px 0 12px; user-select: all; }
+  a { color: var(--accent); }
+  ul.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+  .item { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .item.sel { border: 2px solid var(--accent); padding: 11px 13px; }
+  .item .grow { flex: 1 1 200px; min-width: 0; }
+  .item { min-width: 0; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .tests { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+  .test { border: 1px solid var(--line); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .test b { font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
+  td { padding: 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+  td:first-child { color: var(--muted); padding-right: 12px; width: 45%; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+  .btns .b { min-width: 36px; min-height: 30px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line2); font-size: 12px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+  .btns .b.on { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 700; }
+  .q { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .q .row button[aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); }
+  select { font: inherit; min-height: 44px; border-radius: 12px; background: var(--bg); color: var(--text); border: 1px solid var(--line2); padding: 0 12px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 12px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 0; }
+  #streamHolder { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; overflow: hidden; display: none; margin-top: 12px; }
+  #streamHolder.show { display: block; }
+  details summary { cursor: pointer; color: var(--muted); min-height: 32px; }
+  .warnbox { border: 1px solid var(--warn); color: var(--warn); border-radius: 12px; padding: 10px 12px; font-size: 14px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Zero<span>Pad</span></div>
+  <div class="sub">Protocol test — step 1</div>
+  <div class="pill" id="authPill"><span class="dot" id="authDot"></span><span id="authPillText">Starting…</span></div>
+</header>
+
+<main>
+  <section id="secSignin">
+    <h2><span class="n" id="n1">1</span>Sign in to Xbox</h2>
+    <p class="hint">Use the Microsoft account that is signed in on your Xbox.</p>
+    <div id="signinBody">Starting…</div>
+  </section>
+
+  <section id="secConsole">
+    <h2><span class="n" id="n2">2</span>Pick your Xbox</h2>
+    <p class="hint">The Xbox must be on (or in sleep mode) with remote features turned on in Settings → Devices &amp; connections → Remote features.</p>
+    <div id="consoleBody" class="muted">Sign in first.</div>
+  </section>
+
+  <section id="secPad">
+    <h2><span class="n" id="n3">3</span>Controller on this PC</h2>
+    <p class="hint">Connect the controller to this PC (USB or Bluetooth) and press a button so the browser sees it.</p>
+    <div id="browserWarn"></div>
+    <ul class="list" id="padList"><li class="muted">No controller yet. Press any button on it.</li></ul>
+  </section>
+
+  <section id="secRun" class="wide">
+    <h2><span class="n" id="n4">4</span>Run the tests</h2>
+    <p class="hint">Run each test once. Watch your TV while you press buttons. Each test takes about a minute.</p>
+    <div id="runWarn"></div>
+    <div class="tests" id="testCards"></div>
+    <div id="runPanel"></div>
+    <div id="streamHolder"></div>
+  </section>
+
+  <section id="secResults" class="wide">
+    <h2><span class="n" id="n5">5</span>Results</h2>
+    <p class="hint">When you've run the tests, press Save results and send me the file, or Copy and paste it into our chat.</p>
+    <pre id="resultsText">No tests run yet.</pre>
+    <div class="row" style="margin-top: 12px">
+      <button type="button" class="primary" id="saveBtn">Save results</button>
+      <button type="button" id="copyBtn">Copy results</button>
+      <span class="muted" id="saveMsg" role="status"></span>
+    </div>
+    <details style="margin-top: 14px"><summary>Technical log</summary><pre id="log"></pre></details>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

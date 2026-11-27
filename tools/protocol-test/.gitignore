@@ -1,0 +1,5 @@
+node_modules/
+build/
+dist/
+zeropad-signin.json
+zeropad-test-results.txt
