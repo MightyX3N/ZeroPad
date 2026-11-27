@@ -1,22 +1,24 @@
 //! Controllers on this device, read with SDL3, turned into Xbox controller frames.
 //!
 //! SDL3 reads PlayStation, Xbox, Switch, Steam (2015 and 2026) and most other controllers
-//! directly — the Steam Controller (2026) without Steam. Controllers get Xbox player slots in the
-//! order they are connected. Runs on its own thread; talk to it through [`Pads`].
+//! directly — the Steam Controller (2026) without Steam, including its two touchpads, gyro,
+//! stick-top and grip touch. Controllers get Xbox player slots in the order they are connected.
+//! Each controller has its own keybind [`Profile`]. Runs on its own thread; talk to it through [`Pads`].
 
+pub mod haptics;
 pub mod keybinds;
 mod test_pad;
 
-use keybinds::{Profile, XboxButton};
+use keybinds::{GyroOutput, Haptic, Input, InputSet, Mapper, Profile, RawState, Touch};
 use sdl3::event::Event;
-use sdl3::gamepad::{Axis, Gamepad, GamepadType};
+use sdl3::gamepad::{Axis, Button, Gamepad, GamepadType};
 use serde::Serialize;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use zeropad_core::input::{Buttons, GamepadFrame, Vibration};
+use zeropad_core::input::{GamepadFrame, Vibration};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PadKind {
     SteamController,
@@ -41,20 +43,43 @@ pub struct PadInfo {
     /// Why this pad is not used (e.g. a virtual copy made by SteamlessController).
     pub ignored: Option<String>,
     pub touchpads: u16,
+    /// Has a gyro that can be used.
+    pub gyro: bool,
+    /// Touchpad haptics (click and ticks) can be played on this controller.
+    pub haptics: bool,
+    /// Everything on this controller that can be bound.
+    pub inputs: Vec<Input>,
+    /// Name of the keybind profile in use.
+    pub profile: String,
+}
+
+/// Live raw state for the keybind editor.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct RawView {
+    pub pressed: Vec<Input>,
+    pub touch: [Option<Touch>; 2],
+    pub gyro_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PadEvent {
     /// The list of controllers changed.
-    List { pads: Vec<PadInfo>, steamless_running: bool },
+    List { pads: Vec<PadInfo>, steamless_running: bool, steam_running: bool },
     /// New state for one Xbox slot. `None` = unplugged.
     Frame { slot: u8, frame: Option<GamepadFrame> },
+    /// Raw inputs of a controller (only while watching, for the keybind editor).
+    Raw { id: u32, view: RawView },
+    /// A touchpad haptic was played (only while watching).
+    Haptic { id: u32, touchpad: u8, click: bool },
 }
 
 enum Command {
     Rumble(Vibration),
-    SetProfile(Profile),
+    SetProfile(u32, Profile),
+    SetDefaultProfile(Profile),
+    Watch(bool),
+    TestHaptic(u32, u8, i8),
     Stop,
 }
 
@@ -89,8 +114,24 @@ impl Pads {
         let _ = self.cmd.send(Command::Rumble(v));
     }
 
-    pub fn set_profile(&self, p: Profile) {
-        let _ = self.cmd.send(Command::SetProfile(p));
+    /// Profile for one controller (by [`PadInfo::id`]).
+    pub fn set_profile(&self, pad_id: u32, p: Profile) {
+        let _ = self.cmd.send(Command::SetProfile(pad_id, p));
+    }
+
+    /// Profile for controllers that have not been given one.
+    pub fn set_default_profile(&self, p: Profile) {
+        let _ = self.cmd.send(Command::SetDefaultProfile(p));
+    }
+
+    /// Send [`PadEvent::Raw`] / [`PadEvent::Haptic`] events (for the keybind editor).
+    pub fn watch(&self, on: bool) {
+        let _ = self.cmd.send(Command::Watch(on));
+    }
+
+    /// Plays a touchpad click so the strength can be felt while setting it.
+    pub fn test_haptic(&self, pad_id: u32, touchpad: u8, gain_db: i8) {
+        let _ = self.cmd.send(Command::TestHaptic(pad_id, touchpad, gain_db));
     }
 }
 
@@ -112,6 +153,16 @@ struct Open {
     vendor: u16,
     product: u16,
     ignored: Option<String>,
+    /// Steam Controller (2026): extra raw buttons for touch sensors and touchpad clicks.
+    triton: bool,
+    has_gyro: bool,
+    gyro_on: bool,
+    profile: Option<Profile>,
+    mapper: Mapper,
+    haptics: Option<haptics::Haptics>,
+    last_read: Instant,
+    last_raw: Option<RawView>,
+    last_raw_sent: Instant,
 }
 
 fn kind_of(pad: &Gamepad) -> PadKind {
@@ -128,14 +179,27 @@ fn kind_of(pad: &Gamepad) -> PadKind {
     }
 }
 
-fn steamless_running(sys: &mut sysinfo::System) -> bool {
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes().values().any(|p| p.name().to_string_lossy().to_lowercase().contains("steamlesscontroller"))
+/// The profile a controller starts with before the app gives it one.
+pub fn default_profile_for(kind: PadKind) -> Profile {
+    match kind {
+        PadKind::SteamController => Profile::steam_controller(),
+        PadKind::DualSense | PadKind::DualShock4 => Profile::playstation(),
+        _ => Profile::default(),
+    }
+}
+
+fn process_running(sys: &sysinfo::System, f: impl Fn(&str) -> bool) -> bool {
+    sys.processes().values().any(|p| f(&p.name().to_string_lossy().to_lowercase()))
 }
 
 /// The virtual pads SteamlessController creates (ViGEm: Xbox 360 or DualShock 4).
 fn looks_virtual(vendor: u16, product: u16) -> bool {
     matches!((vendor, product), (0x045e, 0x028e) | (0x054c, 0x05c4) | (0x054c, 0x09cc))
+}
+
+/// Steam's own client (not steamwebhelper etc.).
+fn is_steam_process(name: &str) -> bool {
+    matches!(name, "steam.exe" | "steam" | "steam_osx")
 }
 
 fn axis(v: i16) -> f32 {
@@ -145,32 +209,124 @@ fn trig(v: i16) -> f32 {
     (v.max(0) as f32 / 32767.0).clamp(0.0, 1.0)
 }
 
-/// Reads one controller into an Xbox frame, applying the keybind profile.
-fn read_frame(pad: &Gamepad, profile: &Profile) -> GamepadFrame {
-    let mut f = GamepadFrame::default();
-    let mut b = Buttons::default();
-    for (sdl, xbox) in profile.buttons() {
-        if pad.button(sdl) {
-            match xbox {
-                XboxButton::LeftTrigger => f.left_trigger = 1.0,
-                XboxButton::RightTrigger => f.right_trigger = 1.0,
-                other => {
-                    if let Some(bit) = other.bit() {
-                        b.set(bit, true);
-                    }
-                }
-            }
+const STANDARD: [(Button, Input); 20] = [
+    (Button::South, Input::South),
+    (Button::East, Input::East),
+    (Button::West, Input::West),
+    (Button::North, Input::North),
+    (Button::Back, Input::Back),
+    (Button::Guide, Input::Guide),
+    (Button::Start, Input::Start),
+    (Button::LeftStick, Input::LeftStick),
+    (Button::RightStick, Input::RightStick),
+    (Button::LeftShoulder, Input::LeftShoulder),
+    (Button::RightShoulder, Input::RightShoulder),
+    (Button::DPadUp, Input::DPadUp),
+    (Button::DPadDown, Input::DPadDown),
+    (Button::DPadLeft, Input::DPadLeft),
+    (Button::DPadRight, Input::DPadRight),
+    (Button::Misc1, Input::Misc1),
+    (Button::LeftPaddle1, Input::LeftPaddle1),
+    (Button::RightPaddle1, Input::RightPaddle1),
+    (Button::LeftPaddle2, Input::LeftPaddle2),
+    (Button::RightPaddle2, Input::RightPaddle2),
+];
+
+/// Raw joystick buttons of the Steam Controller (2026), from SDL's Triton driver.
+const TRITON: [(i32, Input); 11] = [
+    (11, Input::Misc1),
+    (12, Input::RightPaddle1),
+    (13, Input::LeftPaddle1),
+    (14, Input::RightPaddle2),
+    (15, Input::LeftPaddle2),
+    (16, Input::Touchpad2Click),
+    (17, Input::Touchpad1Click),
+    (18, Input::RightStickTouch),
+    (19, Input::LeftStickTouch),
+    (20, Input::RightGripTouch),
+    (21, Input::LeftGripTouch),
+];
+
+fn joystick_button_count(pad: &Gamepad) -> i32 {
+    unsafe {
+        let j = sdl3::sys::gamepad::SDL_GetGamepadJoystick(pad.raw());
+        if j.is_null() { 0 } else { sdl3::sys::joystick::SDL_GetNumJoystickButtons(j) }
+    }
+}
+
+fn joystick_button(pad: &Gamepad, i: i32) -> bool {
+    unsafe {
+        let j = sdl3::sys::gamepad::SDL_GetGamepadJoystick(pad.raw());
+        !j.is_null() && sdl3::sys::joystick::SDL_GetJoystickButton(j, i)
+    }
+}
+
+fn touch_finger(pad: &Gamepad, touchpad: i32) -> Option<Touch> {
+    let (mut down, mut x, mut y, mut p) = (false, 0f32, 0f32, 0f32);
+    let ok = unsafe { sdl3::sys::gamepad::SDL_GetGamepadTouchpadFinger(pad.raw(), touchpad, 0, &mut down, &mut x, &mut y, &mut p) };
+    (ok && down).then_some(Touch { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0) })
+}
+
+/// Everything this controller has that can be bound.
+fn inputs_of(o: &Open) -> Vec<Input> {
+    let mut v: Vec<Input> = STANDARD.iter().filter(|(b, _)| o.pad.has_button(*b)).map(|(_, i)| *i).collect();
+    v.extend([Input::LeftTriggerPull, Input::RightTriggerPull]);
+    let tp = o.pad.touchpads_count();
+    if o.triton {
+        v.extend(TRITON.iter().map(|(_, i)| *i));
+    } else if o.pad.has_button(Button::Touchpad) {
+        v.push(Input::Touchpad1Click);
+    }
+    if tp >= 1 {
+        v.push(Input::Touchpad1Touch);
+    }
+    if tp >= 2 {
+        v.push(Input::Touchpad2Touch);
+    }
+    Input::ALL.iter().copied().filter(|i| v.contains(i)).collect()
+}
+
+fn read_raw(o: &Open, dt: f32) -> RawState {
+    let pad = &o.pad;
+    let mut pressed = InputSet::default();
+    for (b, i) in STANDARD {
+        if pad.button(b) {
+            pressed.set(i, true);
         }
     }
-    f.buttons = b;
-    f.left_x = axis(pad.axis(Axis::LeftX));
-    f.left_y = -axis(pad.axis(Axis::LeftY)); // SDL: down positive. Xbox: up positive.
-    f.right_x = axis(pad.axis(Axis::RightX));
-    f.right_y = -axis(pad.axis(Axis::RightY));
-    f.left_trigger = f.left_trigger.max(trig(pad.axis(Axis::TriggerLeft)));
-    f.right_trigger = f.right_trigger.max(trig(pad.axis(Axis::TriggerRight)));
-    profile.apply_sticks(&mut f);
-    f
+    if o.triton {
+        for (n, i) in TRITON {
+            if joystick_button(pad, n) {
+                pressed.set(i, true);
+            }
+        }
+    } else if pad.button(Button::Touchpad) {
+        pressed.set(Input::Touchpad1Click, true);
+    }
+    let tp = pad.touchpads_count().min(2) as i32;
+    let mut touch = [None, None];
+    for (t, slot) in touch.iter_mut().enumerate().take(tp as usize) {
+        *slot = touch_finger(pad, t as i32);
+    }
+    let gyro = if o.gyro_on {
+        let mut g = [0f32; 3];
+        let ok = unsafe { sdl3::sys::gamepad::SDL_GetGamepadSensorData(pad.raw(), sdl3::sys::sensor::SDL_SENSOR_GYRO, g.as_mut_ptr(), 3) };
+        ok.then_some(g)
+    } else {
+        None
+    };
+    RawState {
+        pressed,
+        left_x: axis(pad.axis(Axis::LeftX)),
+        left_y: -axis(pad.axis(Axis::LeftY)), // SDL: down positive. Xbox: up positive.
+        right_x: axis(pad.axis(Axis::RightX)),
+        right_y: -axis(pad.axis(Axis::RightY)),
+        left_trigger: trig(pad.axis(Axis::TriggerLeft)),
+        right_trigger: trig(pad.axis(Axis::TriggerRight)),
+        touch,
+        gyro,
+        dt,
+    }
 }
 
 fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mpsc::Sender<Result<(), String>>) -> Result<(), String> {
@@ -187,10 +343,11 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
     let _ = ready.send(Ok(()));
 
     let mut open: Vec<Open> = Vec::new();
-    let mut profile = Profile::default();
+    let mut default_profile: Option<Profile> = None;
+    let mut watching = false;
     let mut sys = sysinfo::System::new().map_err(|e| e.to_string())?;
-    let mut steamless = steamless_running(&mut sys);
-    let mut last_proc_check = Instant::now();
+    let mut proc_state = (false, false);
+    let mut last_proc_check = Instant::now() - Duration::from_secs(60);
     let mut list_dirty = true;
     let mut last_battery_check = Instant::now();
     let mut test_pads = test_pad::TestPads::from_env();
@@ -200,7 +357,31 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 Command::Stop => return Ok(()),
-                Command::SetProfile(p) => profile = p,
+                Command::SetProfile(id, mut p) => {
+                    p.sanitize();
+                    if let Some(o) = open.iter_mut().find(|o| o.id == id) {
+                        if o.profile.as_ref().map(|x| &x.name) != Some(&p.name) {
+                            list_dirty = true;
+                        }
+                        o.profile = Some(p);
+                    }
+                }
+                Command::SetDefaultProfile(mut p) => {
+                    p.sanitize();
+                    default_profile = Some(p);
+                    list_dirty = true;
+                }
+                Command::Watch(on) => {
+                    watching = on;
+                    for o in open.iter_mut() {
+                        o.last_raw = None;
+                    }
+                }
+                Command::TestHaptic(id, touchpad, gain) => {
+                    if let Some(o) = open.iter_mut().find(|o| o.id == id) {
+                        play(o, Haptic::Click { pad: touchpad, gain_db: gain }, watching, on_event);
+                    }
+                }
                 Command::Rumble(v) => {
                     if let Some(o) = open.iter_mut().find(|o| o.slot == Some(v.index)) {
                         let ms = (v.duration_ms as u32).max(1);
@@ -230,8 +411,34 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
                             let kind = kind_of(&pad);
                             let vendor = pad.vendor_id().unwrap_or(0);
                             let product = pad.product_id().unwrap_or(0);
-                            log::info!("controller connected: {} ({kind:?}, {vendor:04x}:{product:04x})", pad.name().unwrap_or_default());
-                            open.push(Open { id: which_raw, pad, slot: None, last: None, kind, vendor, product, ignored: None });
+                            let triton = kind == PadKind::SteamController && joystick_button_count(&pad) >= 22;
+                            let has_gyro = unsafe { sdl3::sys::gamepad::SDL_GamepadHasSensor(pad.raw(), sdl3::sys::sensor::SDL_SENSOR_GYRO) };
+                            let haptics = if triton { haptics::Haptics::open(&pad) } else { None };
+                            log::info!(
+                                "controller connected: {} ({kind:?}, {vendor:04x}:{product:04x}, touchpads {}, gyro {has_gyro}, touchpad haptics {})",
+                                pad.name().unwrap_or_default(),
+                                pad.touchpads_count(),
+                                haptics.is_some()
+                            );
+                            open.push(Open {
+                                id: which_raw,
+                                pad,
+                                slot: None,
+                                last: None,
+                                kind,
+                                vendor,
+                                product,
+                                ignored: None,
+                                triton,
+                                has_gyro,
+                                gyro_on: false,
+                                profile: None,
+                                mapper: Mapper::default(),
+                                haptics,
+                                last_read: Instant::now(),
+                                last_raw: None,
+                                last_raw_sent: Instant::now(),
+                            });
                             list_dirty = true;
                         }
                         Err(e) => log::warn!("could not open controller {which}: {e}"),
@@ -252,13 +459,18 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
         }
 
         if last_proc_check.elapsed() > Duration::from_secs(3) {
-            let now = steamless_running(&mut sys);
-            if now != steamless {
-                steamless = now;
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let now = (
+                process_running(&sys, |n| n.contains("steamlesscontroller")),
+                process_running(&sys, is_steam_process),
+            );
+            if now != proc_state {
+                proc_state = now;
                 list_dirty = true;
             }
             last_proc_check = Instant::now();
         }
+        let (steamless, steam) = proc_state;
         if last_battery_check.elapsed() > Duration::from_secs(30) {
             list_dirty = true;
             last_battery_check = Instant::now();
@@ -293,6 +505,7 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
                 .iter()
                 .map(|o| {
                     let power = o.pad.power_info();
+                    let profile = o.profile.clone().or_else(|| default_profile.clone()).unwrap_or_else(|| default_profile_for(o.kind));
                     PadInfo {
                         id: o.id,
                         name: o.pad.name().unwrap_or_else(|| "Controller".into()),
@@ -302,17 +515,44 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
                         wired: matches!(o.pad.connection_state(), Ok(sdl3::joystick::ConnectionState::Wired)),
                         ignored: o.ignored.clone(),
                         touchpads: o.pad.touchpads_count(),
+                        gyro: o.has_gyro,
+                        haptics: o.triton,
+                        inputs: inputs_of(o),
+                        profile: profile.name,
                     }
                 })
                 .collect();
-            on_event(PadEvent::List { pads, steamless_running: steamless });
+            on_event(PadEvent::List { pads, steamless_running: steamless, steam_running: steam });
         }
 
         // Read state.
         gp.update();
         for o in open.iter_mut() {
+            if o.slot.is_none() && !watching {
+                continue;
+            }
+            let profile = o.profile.clone().or_else(|| default_profile.clone()).unwrap_or_else(|| default_profile_for(o.kind));
+            // Gyro only runs while something uses it (saves the controller's battery).
+            let want_gyro = o.has_gyro && (profile.gyro.output != GyroOutput::Off || watching);
+            if want_gyro != o.gyro_on {
+                o.gyro_on = unsafe { sdl3::sys::gamepad::SDL_SetGamepadSensorEnabled(o.pad.raw(), sdl3::sys::sensor::SDL_SENSOR_GYRO, want_gyro) } && want_gyro;
+            }
+            let dt = o.last_read.elapsed().as_secs_f32().min(0.1);
+            o.last_read = Instant::now();
+            let raw = read_raw(o, dt);
+            let (mut f, haptics) = o.mapper.map(&raw, &profile, o.triton);
+            for h in haptics {
+                play(o, h, watching, on_event);
+            }
+            if watching {
+                let view = RawView { pressed: o.mapper.pressed().list(), touch: raw.touch, gyro_active: o.mapper.gyro_active };
+                if o.last_raw.as_ref() != Some(&view) && o.last_raw_sent.elapsed() > Duration::from_millis(30) {
+                    o.last_raw = Some(view.clone());
+                    o.last_raw_sent = Instant::now();
+                    on_event(PadEvent::Raw { id: o.id, view });
+                }
+            }
             let Some(slot) = o.slot else { continue };
-            let mut f = read_frame(&o.pad, &profile);
             f.index = slot;
             if o.last != Some(f) {
                 o.last = Some(f);
@@ -321,6 +561,19 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
         }
 
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn play(o: &mut Open, h: Haptic, watching: bool, on_event: &dyn Fn(PadEvent)) {
+    if let Some(hp) = o.haptics.as_mut() {
+        hp.play(h);
+    }
+    if watching {
+        let (touchpad, click) = match h {
+            Haptic::Tick { pad, .. } => (pad, false),
+            Haptic::Click { pad, .. } => (pad, true),
+        };
+        on_event(PadEvent::Haptic { id: o.id, touchpad, click });
     }
 }
 

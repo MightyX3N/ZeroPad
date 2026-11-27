@@ -116,7 +116,7 @@ async fn connect(account: Arc<Account>, args: &[String]) -> Result<()> {
                 zeropad_pads::PadEvent::Frame { slot, frame } => {
                     let _ = ftx.send((slot, frame));
                 }
-                zeropad_pads::PadEvent::List { pads, steamless_running } => {
+                zeropad_pads::PadEvent::List { pads, steamless_running, steam_running } => {
                     for p in &pads {
                         let slot = p.slot.map(|s| format!("player {}", s + 1)).unwrap_or_else(|| "not used".into());
                         println!("  controller: {} ({:?}) → {}{}", p.name, p.kind, slot, p.ignored.as_ref().map(|r| format!(" — {r}")).unwrap_or_default());
@@ -124,7 +124,11 @@ async fn connect(account: Arc<Account>, args: &[String]) -> Result<()> {
                     if steamless_running {
                         println!("  SteamlessController is running. ZeroPad reads the Steam Controller itself, so you can close it.");
                     }
+                    if steam_running {
+                        println!("  Steam is running. Steam may use your controller for its desktop layout (mouse, touchpads). Close Steam if buttons act strangely.");
+                    }
                 }
+                _ => {}
             })
             .map_err(|e| anyhow::anyhow!("controllers: {e}"))?,
         )

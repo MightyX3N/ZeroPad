@@ -8,6 +8,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 
 let S = null            // latest snapshot from the backend
 let view = 'playing'
+let watching = false
 const lastHtml = {}
 
 const KIND = { 'steam-controller': 'Steam Controller', 'dual-sense': 'DualSense', 'dual-shock4': 'DualShock 4', xbox: 'Xbox controller', 'switch-pro': 'Switch Pro', other: 'Controller' }
@@ -114,6 +115,7 @@ function viewPlaying() {
       <h2>Controllers</h2>
       <ul class="list">${padsList(true)}</ul>
       ${S.steamless_running ? `<div class="warnbox">SteamlessController is running. ZeroPad reads the Steam Controller itself, so you can close SteamlessController.</div>` : ''}
+      ${steamTip()}
       ${c.phase === 'connected' ? `<div class="card stack"><h2 style="margin:0">Connection</h2>
         <div class="kv"><span>Status</span><span>Connected${c.connected_after_ms ? ` in ${(c.connected_after_ms / 1000).toFixed(1)} s` : ''}</span></div>
         <div class="kv"><span>Video (never shown)</span><span data-live="video">–</span></div>
@@ -126,6 +128,7 @@ function viewPads() {
   return `<div class="grow stack">
       <div><h1>Controllers</h1><p class="muted">Player order is the order the controllers were connected. Unplug and reconnect a controller to move it to the end.</p></div>
       ${S.steamless_running ? `<div class="warnbox">SteamlessController is running. ZeroPad reads the Steam Controller itself and ignores the copy SteamlessController makes, so you can close it.</div>` : ''}
+      ${steamTip()}
       <ul class="list">${padsList(false)}</ul>
       <p class="muted small">Works with PlayStation, Xbox, Switch, Steam and most other controllers connected to this computer.</p>
     </div>`
@@ -174,7 +177,9 @@ function draw() {
   }
 
   $('tabs').hidden = !signedIn()
-  for (const v of ['signin', 'playing', 'pads', 'consoles']) $('view-' + v).hidden = true
+  for (const v of ['signin', 'playing', 'pads', 'keys', 'consoles']) $('view-' + v).hidden = true
+  const watch = signedIn() && view === 'keys'
+  if (watch !== watching) { watching = watch; invoke('watch_pads', { on: watch }) }
   if (!signedIn()) {
     $('view-signin').hidden = false
     paint('signinBody', viewSignin())
@@ -185,6 +190,7 @@ function draw() {
   if (view === 'playing') paint('view-playing', viewPlaying())
   if (view === 'pads') paint('view-pads', viewPads())
   if (view === 'consoles') paint('view-consoles', viewConsoles())
+  if (view === 'keys') { paint('view-keys', viewKeys()); applyRaw() }
   live()
 }
 
@@ -206,6 +212,7 @@ document.addEventListener('click', async (ev) => {
   if (!t) return
   if (t.parentElement && t.parentElement.id === 'tabs') { view = t.dataset.view; draw(); return }
   const act = t.dataset.act
+  if (act && act.startsWith('k-')) { await keysAction(act, t); return }
   if (act === 'signin') { t.disabled = true; try { await call('sign_in') } finally { t.disabled = false } }
   if (act === 'open-link') call('open_link', { url: t.dataset.url })
   if (act === 'connect') { view = 'playing'; await call('connect', { serverId: t.dataset.id }); draw() }
@@ -221,7 +228,9 @@ document.addEventListener('change', (ev) => {
 // Controller navigation (only while not connected; then the controller plays on the Xbox).
 // Moves through controls in their normal order, like Tab / Shift+Tab.
 function focusables() {
-  return Array.from(document.querySelectorAll('button, input, a[href]')).filter((e) => !e.disabled && e.offsetParent !== null)
+  // With the picker open, only its buttons; otherwise the page.
+  const root = $('picker').open ? $('picker') : document
+  return Array.from(root.querySelectorAll('button, input, a[href]')).filter((e) => !e.disabled && e.offsetParent !== null && (root !== document || !$('picker').contains(e)))
 }
 function move(dir) {
   const list = focusables()
@@ -233,10 +242,20 @@ function move(dir) {
 }
 T.event.listen('nav', (e) => {
   const n = e.payload
+  // While waiting for "press it on the controller", the press is the answer, not navigation.
+  if ((picker && picker.capture) || Date.now() < navBlockUntil) return
+  const a = document.activeElement
+  // Left / right change a focused slider.
+  if (a && a.type === 'range' && (n === 'left' || n === 'right')) {
+    if (n === 'left') a.stepDown(); else a.stepUp()
+    a.dispatchEvent(new Event('input', { bubbles: true }))
+    a.dispatchEvent(new Event('change', { bubbles: true }))
+    return
+  }
   if (n === 'up' || n === 'left') move(-1)
   else if (n === 'down' || n === 'right') move(1)
-  else if (n === 'ok' && document.activeElement && document.activeElement !== document.body) document.activeElement.click()
-  else if (n === 'back') { view = 'playing'; draw() }
+  else if (n === 'ok' && a && a !== document.body) a.click()
+  else if (n === 'back') { if ($('picker').open) closePicker(); else { view = 'playing'; draw() } }
 })
 
 T.event.listen('state', (e) => { S = e.payload; draw() })

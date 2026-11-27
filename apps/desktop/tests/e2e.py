@@ -86,6 +86,165 @@ def session(data_dir):
     return d, drv
 
 
+def js(d, code):
+    return d.execute_script(code)
+
+
+def click_text(d, text_, scope='document'):
+    """Clicks the visible button whose text is exactly `text_`, like a user would."""
+    ok = js(d, f"const b = [...{scope}.querySelectorAll('button')].find(b => b.offsetParent && b.textContent.trim() === {json.dumps(text_)}); if (b) b.click(); return !!b")
+    if not ok:
+        raise AssertionError(f'no button {text_!r}; page:\n' + text(d))
+    time.sleep(0.4)
+
+
+def keys_tab(d, sub):
+    js(d, "document.querySelector('#tabs button[data-view=\"keys\"]').click()")
+    time.sleep(0.3)
+    js(d, f"document.querySelector('[data-act=\"k-tab\"][data-v=\"{sub}\"]').click()")
+    time.sleep(0.4)
+
+
+def editing(d):
+    return js(d, "return document.getElementById('pname').value")
+
+
+def keybinds(d):
+    print('Steam Controller (2026) plugged in: touchpads, stick touch, gyro')
+    pad('attach Test_Steam_Controller 28de 1302 22 2 1')
+    js(d, "document.querySelector('#tabs button[data-view=\"pads\"]').click()")
+    wait(d, lambda: 'Test Steam Controller' in text(d), 'steam controller listed')
+    keys_tab(d, 'buttons')
+    click_text(d, 'P2 · Test Steam Controller')
+    wait(d, lambda: editing(d) == 'Steam Controller', 'steam controller default profile')
+    check('Right stick top' in text(d) and 'Left grip' in text(d) and 'R4' in text(d), 'stick-top touch, grip touch and paddles can be bound')
+    pad('button 18 1')
+    wait(d, lambda: js(d, "return document.querySelector('.bind[data-input=\"right-stick-touch\"]').classList.contains('on')"), 'stick touch lights up')
+    check(True, 'touching the right stick top lights it up in the list')
+    pad('button 18 0')
+    d.save_screenshot(os.path.join(OUT, '6-keys-buttons.png'))
+
+    print('Bind a control by pressing it: left grip → Y')
+    click_text(d, 'Find a control by pressing it')
+    wait(d, lambda: js(d, "return document.getElementById('picker').open"), 'find dialog')
+    time.sleep(0.5)
+    pad('button 21 1')
+    wait(d, lambda: 'Left grip does' in js(d, "return document.getElementById('pickerTitle').textContent"), 'picker for the pressed control', timeout=5)
+    pad('button 21 0')
+    click_text(d, 'Y', "document.getElementById('picker')")
+    wait(d, lambda: js(d, "return document.querySelector('[data-key=\"b-left-grip-touch\"]').textContent.trim()") == 'Y', 'binding shown')
+    pad('button 21 1'); time.sleep(0.3); pad('button 21 0'); time.sleep(0.4)
+    check('Y@1' in mock_report()['buttonsSeen'], 'gripping the left grip presses Y on the Xbox (player 2)')
+
+    print('Touchpads: left = D-pad when pressed, with a haptic click')
+    keys_tab(d, 'touchpads')
+    check(js(d, "return document.querySelector('[data-key=\"mode0-d-pad\"]').getAttribute('aria-pressed')") == 'true', 'left touchpad is a D-pad by default')
+    check(js(d, "return document.querySelector('[data-key=\"mode1-stick-swipe\"]').getAttribute('aria-pressed')") == 'true', 'right touchpad swipes the camera by default')
+    check('Haptic strength' in text(d), 'haptics settings shown')
+    js(d, "window.__flashes = 0; new MutationObserver(m => m.forEach(x => { if (x.target.classList.contains('go')) window.__flashes++ })).observe(document.getElementById('view-keys'), {subtree: true, attributes: true, attributeFilter: ['class']})")
+    pad('touch 0 1 0.5 0.05')
+    wait(d, lambda: js(d, "return document.querySelector('.tpad[data-tpad=\"0\"] .finger').style.display") == 'block', 'finger shown on the left touchpad')
+    before = 'DPadUp@1' in mock_report()['buttonsSeen']
+    check(not before, 'touching alone does not press the D-pad')
+    pad('button 17 1'); time.sleep(0.4)
+    check('DPadUp@1' in mock_report()['buttonsSeen'], 'pressing the top of the left touchpad = D-pad up on the Xbox')
+    check(js(d, 'return window.__flashes') >= 1, 'a haptic click was played when pressing down')
+    pad('button 17 0'); pad('touch 0 0 0.5 0.05')
+    d.save_screenshot(os.path.join(OUT, '7-keys-touchpads.png'))
+
+    print('Right touchpad swipe turns the camera, with ticks')
+    flashes = js(d, 'return window.__flashes')
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for i in range(40):  # a finger sliding right at about 1.5 touchpad widths per second
+        sock.sendto(f'touch 1 1 {0.2 + i * 0.015:.3f} 0.5'.encode(), ('127.0.0.1', PAD_PORT))
+        time.sleep(0.01)
+    time.sleep(0.3)
+    check(mock_report()['maxRightStickX'] > 10000, f"swiping right moves the right stick right ({mock_report()['maxRightStickX']})")
+    check(js(d, 'return window.__flashes') > flashes, 'ticks played while swiping')
+    pad('touch 1 0 0.8 0.5')
+
+    print('Gyro: aim with the right stick while the thumb rests on it')
+    keys_tab(d, 'gyro')
+    click_text(d, 'Right stick (aim)')
+    check(js(d, "return document.querySelector('[data-key=\"gwhen-while-held\"]').getAttribute('aria-pressed')") == 'true', 'on while holding by default')
+    check('Right stick top' in text(d), 'held control is the right stick top')
+    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{MOCK_PORT}/mock/reset', method='POST')).read()
+    check(mock_report()['maxRightStickX'] == 0, 'mock counters reset')
+    pad('gyro 0 0 0')
+    pad('button 18 1')
+    pad('gyro 0 -1.2 0')
+    wait(d, lambda: 'Gyro is on right now' in text(d), 'gyro live indicator')
+    time.sleep(0.3)
+    gx = mock_report()['maxRightStickX']
+    check(gx > 20000, f'turning the controller aims right on the Xbox ({gx})')
+    pad('button 18 0'); pad('gyro 0 0 0')
+    d.save_screenshot(os.path.join(OUT, '8-keys-gyro.png'))
+
+    print('Gyro on/off with any button')
+    click_text(d, 'Turn on/off with')
+    click_text(d, 'Right stick top')
+    wait(d, lambda: js(d, "return document.getElementById('picker').open"), 'control picker')
+    time.sleep(0.5)
+    pad('button 16 1'); time.sleep(0.1); pad('button 16 0')  # right touchpad press
+    wait(d, lambda: js(d, "return document.querySelector('[data-key=\"ginput\"]').textContent.trim()") == 'Right touchpad press', 'toggle control chosen by pressing it')
+    check(True, 'toggle control chosen by pressing it on the controller')
+
+    print('Per-game profile switches in while the game runs')
+    click_text(d, 'Make a copy')
+    wait(d, lambda: editing(d) == 'Steam Controller copy', 'copy in use')
+    click_text(d, 'Same as all games')
+    click_text(d, 'Steam Controller', "document.getElementById('picker')")
+    wait(d, lambda: editing(d) == 'Steam Controller', 'game profile in use while playing')
+    check('In Mock Game' in text(d), 'game row shows the game name')
+
+    print('Sticks')
+    keys_tab(d, 'sticks')
+    js(d, "const c = document.querySelector('[data-key=\"swap\"]'); c.click()")
+    time.sleep(0.5)
+    check(js(d, "return document.querySelector('[data-key=\"swap\"]').checked"), 'swap sticks saved')
+    d.save_screenshot(os.path.join(OUT, '9-keys-sticks.png'))
+
+
+def keybinds_not_connected(d, data_dir):
+    print('Keybinds without a game: the usual profile is back')
+    keys_tab(d, 'buttons')
+    wait(d, lambda: editing(d) == 'Steam Controller copy', 'profile for all games after disconnect')
+    store = json.load(open(os.path.join(data_dir, 'profiles.json')))
+    games = list(store['by_game'].values())
+    check(len(games) == 1 and games[0]['name'] == 'Mock Game' and games[0]['by_kind'].get('steam-controller') == 'Steam Controller', 'per-game choice saved')
+    sc = next(p for p in store['profiles'] if p['name'] == 'Steam Controller')
+    check(sc['buttons'].get('left-grip-touch') == 'Y' and sc['gyro']['output'] == 'right-stick' and sc['swap_sticks'], 'edits saved to the profile')
+    check(sc['gyro']['activation'] == {'when': 'toggle', 'input': 'touchpad2-click'}, 'gyro toggle saved')
+
+    print('Rename')
+    el = d.find_element(By.ID, 'pname')
+    el.clear(); el.send_keys('My Steam')
+    click_text(d, 'Rename')
+    wait(d, lambda: editing(d) == 'My Steam', 'renamed')
+    check(json.load(open(os.path.join(data_dir, 'profiles.json')))['by_kind']['steam-controller'] == 'My Steam', 'controller type follows the rename')
+
+    print('Bind with the controller only: open the picker, move with the stick, press A')
+    js(d, "document.querySelector('[data-key=\"b-right-paddle1\"]').click()")
+    wait(d, lambda: js(d, "return document.getElementById('picker').open"), 'binding picker')
+    time.sleep(0.5)
+    pad('axis 0 -32767'); time.sleep(0.15); pad('axis 0 0'); time.sleep(0.2)
+    focused = js(d, 'return document.activeElement.textContent.trim()')
+    check(focused == 'D-pad right', f'stick moves focus in the picker ({focused!r})')
+    press(0)
+    wait(d, lambda: js(d, "return document.querySelector('[data-key=\"b-right-paddle1\"]').textContent.trim()") == 'D-pad right', 'bound with A')
+    check(True, 'R4 bound to D-pad right with the controller alone')
+
+    print('Steam running tip')
+    steam_dir = tempfile.mkdtemp(prefix='fake-steam-')
+    shutil.copy('/bin/sleep', os.path.join(steam_dir, 'steam'))
+    fake = start([os.path.join(steam_dir, 'steam'), '60'])
+    wait(d, lambda: 'Steam is running' in text(d), 'steam tip', timeout=10)
+    check(True, 'tip shown while Steam runs')
+    d.save_screenshot(os.path.join(OUT, '10-steam-tip.png'))
+    fake.terminate(); fake.wait()
+    wait(d, lambda: 'Steam is running' not in text(d), 'tip gone', timeout=10)
+
+
 def main():
     start(['Xvfb', ':99', '-screen', '0', '1400x1000x24'])
     time.sleep(0.5)
@@ -159,10 +318,12 @@ def main():
         check('connected' in text(d) and 'Disconnect' in text(d), 'active console marked')
         d.save_screenshot(os.path.join(OUT, '4-consoles.png'))
 
+        keybinds(d)
+
         print('Layout at phone size')
         d.set_window_size(390, 844)
         time.sleep(0.5)
-        for v in ['playing', 'pads', 'consoles']:
+        for v in ['playing', 'pads', 'keys', 'consoles']:
             d.execute_script(f'document.querySelector(\'#tabs button[data-view="{v}"]\').click()')
             time.sleep(0.3)
             over = d.execute_script('return document.documentElement.scrollWidth - window.innerWidth')
@@ -178,7 +339,10 @@ def main():
         time.sleep(0.5)
         check(mock_report()['deleted'] >= 1, 'session closed on the Xbox')
 
-        print('Unplugging the controller')
+        keybinds_not_connected(d, data_dir)
+
+        print('Unplugging the controllers')
+        pad('detach')
         pad('detach')
         d.execute_script('document.querySelector(\'#tabs button[data-view="playing"]\').click()')
         wait(d, lambda: 'No controller found' in text(d), 'controller removed from list')

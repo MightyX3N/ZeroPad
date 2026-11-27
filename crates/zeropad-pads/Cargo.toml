@@ -12,3 +12,7 @@ serde_json.workspace = true
 zeropad-core = { path = "../zeropad-core" }
 sdl3 = { version = "0.22", features = ["build-from-source-static"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+# Tests start the controller thread more than once in one process.
+sdl3 = { version = "0.22", features = ["build-from-source-static", "test-mode"] }

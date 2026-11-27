@@ -4,6 +4,10 @@
 use super::*;
 use sdl3::sys::joystick::*;
 use std::sync::{Arc, Mutex};
+use zeropad_core::input::Buttons;
+
+/// SDL runs once per process: tests that start the controller thread take turns.
+static SDL_LOCK: Mutex<()> = Mutex::new(());
 
 struct Virtual {
     id: SDL_JoystickID,
@@ -55,6 +59,7 @@ fn wait<T>(events: &Arc<Mutex<Vec<PadEvent>>>, what: &str, f: impl Fn(&PadEvent)
 
 #[test]
 fn virtual_controller_end_to_end() {
+    let _sdl = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let events = Arc::new(Mutex::new(Vec::<PadEvent>::new()));
     let ev2 = events.clone();
     let pads = Pads::start(move |e| ev2.lock().unwrap().push(e)).expect("start");
@@ -130,9 +135,117 @@ fn virtual_copies_ignored_only_with_steamless() {
 }
 
 #[test]
-fn default_profile_maps_by_position() {
-    let p = keybinds::Profile::default();
-    assert_eq!(p.map[&keybinds::PadButton::South], keybinds::XboxButton::A);
-    assert_eq!(p.map[&keybinds::PadButton::Start], keybinds::XboxButton::Menu);
-    assert_eq!(p.map[&keybinds::PadButton::LeftPaddle1], keybinds::XboxButton::Nothing);
+fn default_profiles_per_kind() {
+    use keybinds::{Input, TouchpadMode, XboxButton};
+    assert_eq!(default_profile_for(PadKind::Xbox).binding(Input::South), XboxButton::A);
+    assert_eq!(default_profile_for(PadKind::DualSense).binding(Input::Touchpad1Click), XboxButton::View);
+    let steam = default_profile_for(PadKind::SteamController);
+    assert_eq!(steam.touchpads[1].mode, TouchpadMode::StickSwipe);
+    assert_eq!(steam.binding(Input::Touchpad1Click), XboxButton::Nothing);
+    assert!(is_steam_process("steam.exe") && is_steam_process("steam") && !is_steam_process("steamwebhelper"));
+}
+
+/// A Steam Controller (2026)-shaped virtual controller: 22 raw buttons, two touchpads, gyro.
+/// Checks stick-top touch, touchpad click + touch → D-pad with haptic click, swipe → right
+/// stick with ticks, and gyro while the thumb rests on the right stick.
+#[test]
+fn steam_controller_touch_gyro_and_haptics() {
+    let _sdl = SDL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use keybinds::{GyroActivation, GyroOutput, Input, XboxButton};
+    let events = Arc::new(Mutex::new(Vec::<PadEvent>::new()));
+    let ev2 = events.clone();
+    let pads = Pads::start(move |e| ev2.lock().unwrap().push(e)).expect("start");
+    pads.watch(true);
+    let name = std::ffi::CString::new("Test Steam Controller").unwrap();
+    let id = unsafe { test_pad::attach(&name, 0x28de, 0x1302, 22, 2, true) };
+    let joy = unsafe { SDL_OpenJoystick(id) };
+    let info = wait(&events, "steam pad listed", |e| match e {
+        PadEvent::List { pads, .. } => pads.iter().find(|p| p.name.contains("Test Steam")).cloned(),
+        _ => None,
+    });
+    assert_eq!(info.kind, PadKind::SteamController);
+    assert!(info.haptics && info.gyro && info.touchpads == 2, "{info:?}");
+    for i in [Input::RightStickTouch, Input::LeftGripTouch, Input::Touchpad2Click, Input::Touchpad2Touch] {
+        assert!(info.inputs.contains(&i), "{i:?} missing from {:?}", info.inputs);
+    }
+    assert_eq!(info.profile, "Steam Controller");
+
+    // Gyro on while the thumb is on the right stick; left stick top touch → Y.
+    let mut p = keybinds::Profile::steam_controller();
+    p.gyro.output = GyroOutput::RightStick;
+    p.gyro.activation = GyroActivation::WhileHeld(Input::RightStickTouch);
+    p.buttons.insert(Input::LeftStickTouch, XboxButton::Y);
+    pads.set_profile(info.id, p);
+    thread::sleep(Duration::from_millis(50));
+    unsafe {
+        SDL_SetJoystickVirtualButton(joy, 19, true); // left stick touch
+        SDL_SetJoystickVirtualButton(joy, 18, true); // right stick touch
+        let g = [0f32, -1.0, 0.0];
+        SDL_SendJoystickVirtualSensorData(joy, sdl3::sys::sensor::SDL_SENSOR_GYRO, 0, g.as_ptr(), 3);
+    }
+    wait(&events, "gyro aim + stick touch", |e| match e {
+        PadEvent::Frame { slot: 0, frame: Some(f) } if f.buttons.has(Buttons::Y) && f.right_x > 0.4 => Some(()),
+        _ => None,
+    });
+    wait(&events, "raw view shows touches", |e| match e {
+        PadEvent::Raw { view, .. } if view.gyro_active && view.pressed.contains(&Input::RightStickTouch) => Some(()),
+        _ => None,
+    });
+    unsafe {
+        SDL_SetJoystickVirtualButton(joy, 18, false);
+        SDL_SetJoystickVirtualButton(joy, 19, false);
+    }
+    wait(&events, "gyro off when thumb leaves", |e| match e {
+        PadEvent::Frame { slot: 0, frame: Some(f) } if f.right_x == 0.0 && !f.buttons.has(Buttons::Y) => Some(()),
+        _ => None,
+    });
+
+    // Left touchpad: touch top, then press it → D-pad up, with a haptic click.
+    unsafe {
+        SDL_SetJoystickVirtualTouchpad(joy, 0, 0, true, 0.5, 0.05, 1.0);
+    }
+    thread::sleep(Duration::from_millis(40));
+    unsafe {
+        SDL_SetJoystickVirtualButton(joy, 17, true);
+    }
+    wait(&events, "touchpad dpad up", |e| match e {
+        PadEvent::Frame { slot: 0, frame: Some(f) } if f.buttons.has(Buttons::DPAD_UP) => Some(()),
+        _ => None,
+    });
+    wait(&events, "haptic click on left touchpad", |e| match e {
+        PadEvent::Haptic { touchpad: 0, click: true, .. } => Some(()),
+        _ => None,
+    });
+    unsafe {
+        SDL_SetJoystickVirtualButton(joy, 17, false);
+        SDL_SetJoystickVirtualTouchpad(joy, 0, 0, false, 0.5, 0.05, 0.0);
+    }
+
+    // Right touchpad: swipe right → camera (right stick) turns right, with ticks.
+    for i in 0..40 {
+        unsafe {
+            SDL_SetJoystickVirtualTouchpad(joy, 1, 0, true, 0.2 + i as f32 * 0.015, 0.5, 1.0);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait(&events, "swipe turns right", |e| match e {
+        PadEvent::Frame { slot: 0, frame: Some(f) } if f.right_x > 0.3 => Some(()),
+        _ => None,
+    });
+    wait(&events, "haptic tick on right touchpad", |e| match e {
+        PadEvent::Haptic { touchpad: 1, click: false, .. } => Some(()),
+        _ => None,
+    });
+    unsafe {
+        SDL_SetJoystickVirtualTouchpad(joy, 1, 0, false, 0.8, 0.5, 0.0);
+    }
+    wait(&events, "lift stops", |e| match e {
+        PadEvent::Frame { slot: 0, frame: Some(f) } if f.right_x == 0.0 => Some(()),
+        _ => None,
+    });
+    unsafe {
+        SDL_CloseJoystick(joy);
+        SDL_DetachVirtualJoystick(id);
+    }
+    drop(pads);
 }

@@ -21,6 +21,6 @@ jobs:
         env:
           SDL_VIDEO_DRIVER: dummy
           SDL_AUDIO_DRIVER: dummy
-        run: cargo test -p zeropad-core -p zeropad-pads
+        run: cargo test -p zeropad-core -p zeropad-pads -p zeropad-desktop
       - name: Build everything
         run: cargo build -p zeropad-cli -p zeropad-desktop

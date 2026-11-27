@@ -60,13 +60,37 @@ pub async fn lookup(base: &str, token: &XstsToken, hex_title_id: &str) -> Result
     let v: Value = res.json().await?;
     let t = &v["titles"][0];
     let name = t["name"].as_str().context("no title name")?.to_string();
-    let image = t["displayImage"].as_str().map(|s| s.to_string());
+    let image = t["displayImage"].as_str().and_then(image_url);
     Ok(TitleInfo { title_id: hex_title_id.to_string(), name, image })
+}
+
+/// Title hub gives cover art as plain "http://" (or "//") links. The app only loads https
+/// pictures (and Windows' WebView2 blocks http ones), so ask for the same picture over https.
+pub fn image_url(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(if let Some(rest) = s.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = s.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        s.to_string()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_art_is_https() {
+        assert_eq!(image_url("http://store-images.s-microsoft.com/image/apps.1.2").unwrap(), "https://store-images.s-microsoft.com/image/apps.1.2");
+        assert_eq!(image_url("//images-eds.xboxlive.com/x").unwrap(), "https://images-eds.xboxlive.com/x");
+        assert_eq!(image_url("https://a/b").unwrap(), "https://a/b");
+        assert_eq!(image_url(""), None);
+    }
 
     #[test]
     fn parses_real_titleinfo() {

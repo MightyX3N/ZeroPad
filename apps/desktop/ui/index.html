@@ -13,6 +13,7 @@
     <nav class="tabs" aria-label="Main" id="tabs">
       <button type="button" data-view="playing" aria-current="page">Now playing</button>
       <button type="button" data-view="pads">Controllers</button>
+      <button type="button" data-view="keys">Keybinds</button>
       <button type="button" data-view="consoles">Consoles</button>
     </nav>
     <div class="pill" id="pill"><span class="dot" id="pillDot"></span><span id="pillText">Starting…</span></div>
@@ -29,10 +30,18 @@
 
     <section class="view" id="view-playing" hidden></section>
     <section class="view" id="view-pads" hidden></section>
+    <section class="view" id="view-keys" hidden></section>
     <section class="view" id="view-consoles" hidden></section>
   </main>
+  <dialog id="picker" aria-labelledby="pickerTitle"><div class="stack">
+    <h2 id="pickerTitle"></h2>
+    <p class="muted small" id="pickerHint" hidden></p>
+    <div class="choices" id="pickerList"></div>
+    <div class="row"><button class="btn small" type="button" id="pickerCancel">Cancel</button></div>
+  </div></dialog>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 </div>
 <script src="app.js"></script>
+<script src="keys.js"></script>
 </body>
 </html>

@@ -41,6 +41,7 @@ const report = {
     gamepadIndexes: [] as number[],
     buttonsSeen: [] as string[],
     maxLeftStickX: 0,
+    maxRightStickX: 0,
     maxRightTrigger: 0,
     metadataFramesInPackets: 0,
     vibrationsSent: 0,
@@ -63,6 +64,7 @@ function decodeInput(buf: Buffer, sendVibration: (index: number) => void) {
             const index = buf.readUInt8(offset)
             const mask = buf.readUInt16LE(offset + 1)
             const lx = buf.readInt16LE(offset + 3)
+            const rx = buf.readInt16LE(offset + 7)
             const rt = buf.readUInt16LE(offset + 13)
             offset += 23
             report.gamepadFrames++
@@ -76,6 +78,7 @@ function decodeInput(buf: Buffer, sendVibration: (index: number) => void) {
             }
             report.maxLeftStickX = Math.max(report.maxLeftStickX, Math.abs(lx))
             report.maxRightTrigger = Math.max(report.maxRightTrigger, rt)
+            report.maxRightStickX = Math.max(report.maxRightStickX, rx)
         }
     }
 }

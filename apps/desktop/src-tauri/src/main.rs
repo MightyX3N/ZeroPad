@@ -9,7 +9,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Mutex;
 use zeropad_core::titles::{self, TitleInfo};
 use zeropad_core::{Account, AuthState, Console, GssvClient, Quality, Session, SessionEvent, SessionOptions};
-use zeropad_pads::{PadEvent, PadInfo, Pads};
+use zeropad_pads::keybinds::Profile;
+use zeropad_pads::{PadEvent, PadInfo, PadKind, Pads};
+
+mod profiles;
 
 fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("ZEROPAD_DATA_DIR") {
@@ -63,8 +66,10 @@ struct Snapshot {
     consoles_error: Option<String>,
     pads: Vec<PadInfo>,
     steamless_running: bool,
+    steam_running: bool,
     conn: Conn,
     settings: Settings,
+    profiles: profiles::Store,
     mock: bool,
 }
 
@@ -74,8 +79,10 @@ struct Inner {
     consoles_error: Option<String>,
     pads: Vec<PadInfo>,
     steamless_running: bool,
+    steam_running: bool,
     conn: Conn,
     settings: Settings,
+    profiles: profiles::Store,
     session: Option<Session>,
     titles: Vec<TitleInfo>,
 }
@@ -98,14 +105,26 @@ impl App {
             consoles_error: i.consoles_error.clone(),
             pads: i.pads.clone(),
             steamless_running: i.steamless_running,
+            steam_running: i.steam_running,
             conn: i.conn.clone(),
             settings: i.settings.clone(),
+            profiles: i.profiles.clone(),
             mock: self.account.is_mock(),
         }
     }
     fn save_settings(s: &Settings) {
         let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::write(data_dir().join("settings.json"), serde_json::to_string_pretty(s).unwrap_or_default());
+    }
+}
+
+/// Gives every controller the profile for its type and the game being played.
+fn apply_profiles(st: &App, i: &Inner) {
+    let title = i.conn.playing.as_ref().filter(|_| i.conn.phase == "connected").map(|p| p.title_id.as_str());
+    if let Some(p) = st.pads.lock().unwrap().as_ref() {
+        for pad in &i.pads {
+            p.set_profile(pad.id, i.profiles.resolve(pad.kind, title));
+        }
     }
 }
 
@@ -295,6 +314,10 @@ async fn handle_session_event(app: &AppHandle, st: &AppState, session: &Session,
         }
     }
     let _ = session;
+    if matches!(e, SessionEvent::Title(_) | SessionEvent::Ended { .. } | SessionEvent::Ready { .. }) {
+        let i = st.inner.lock().await;
+        apply_profiles(st, &i);
+    }
     if let Some(id) = lookup {
         let st2 = st.clone();
         let app2 = app.clone();
@@ -333,6 +356,7 @@ async fn disconnect_inner(st: &AppState) {
         i.conn.phase = "idle".into();
         i.conn.status = "Disconnected".into();
     }
+    apply_profiles(st, &i);
 }
 
 #[tauri::command]
@@ -348,13 +372,21 @@ async fn disconnect(app: AppHandle, st: State<'_, AppState>) -> Result<(), Strin
 async fn pad_loop(app: AppHandle, st: AppState, mut rx: tokio::sync::mpsc::UnboundedReceiver<PadEvent>) {
     while let Some(e) = rx.recv().await {
         match e {
-            PadEvent::List { pads, steamless_running } => {
+            PadEvent::List { pads, steamless_running, steam_running } => {
                 {
                     let mut i = st.inner.lock().await;
                     i.pads = pads;
                     i.steamless_running = steamless_running;
+                    i.steam_running = steam_running;
+                    apply_profiles(&st, &i);
                 }
                 push(&app).await;
+            }
+            PadEvent::Raw { id, view } => {
+                let _ = app.emit("pad-raw", serde_json::json!({ "id": id, "view": view }));
+            }
+            PadEvent::Haptic { id, touchpad, click } => {
+                let _ = app.emit("pad-haptic", serde_json::json!({ "id": id, "touchpad": touchpad, "click": click }));
             }
             PadEvent::Frame { slot, frame } => {
                 let session = st.inner.lock().await.session.clone();
@@ -408,6 +440,68 @@ fn ui_nav(app: &AppHandle, st: &AppState, f: &zeropad_core::GamepadFrame) {
     }
 }
 
+async fn save_store(app: &AppHandle, st: &AppState, i: &Inner) -> Result<(), String> {
+    i.profiles.save(&data_dir())?;
+    apply_profiles(st, i);
+    let _ = app;
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_profile(app: AppHandle, st: State<'_, AppState>, original: Option<String>, profile: Profile) -> Result<(), String> {
+    {
+        let mut i = st.inner.lock().await;
+        i.profiles.upsert(original.as_deref(), profile)?;
+        save_store(&app, st.inner(), &i).await?;
+    }
+    push(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_profile(app: AppHandle, st: State<'_, AppState>, name: String) -> Result<(), String> {
+    {
+        let mut i = st.inner.lock().await;
+        i.profiles.delete(&name)?;
+        save_store(&app, st.inner(), &i).await?;
+    }
+    push(&app).await;
+    Ok(())
+}
+
+/// Chooses the profile for a controller type: for all games, or (`for_game`) for the game being played.
+#[tauri::command]
+async fn assign_profile(app: AppHandle, st: State<'_, AppState>, kind: PadKind, name: Option<String>, for_game: bool) -> Result<(), String> {
+    {
+        let mut i = st.inner.lock().await;
+        let game = if for_game {
+            let p = i.conn.playing.clone().ok_or("No game is running")?;
+            Some((p.title_id, p.name))
+        } else {
+            None
+        };
+        i.profiles.assign(kind, name.as_deref(), game.as_ref().map(|(a, b)| (a.as_str(), b.as_str())))?;
+        save_store(&app, st.inner(), &i).await?;
+    }
+    push(&app).await;
+    Ok(())
+}
+
+/// Live controller inputs for the keybind editor.
+#[tauri::command]
+fn watch_pads(st: State<'_, AppState>, on: bool) {
+    if let Some(p) = st.pads.lock().unwrap().as_ref() {
+        p.watch(on);
+    }
+}
+
+#[tauri::command]
+fn test_haptic(st: State<'_, AppState>, pad_id: u32, touchpad: u8, gain_db: i8) {
+    if let Some(p) = st.pads.lock().unwrap().as_ref() {
+        p.test_haptic(pad_id, touchpad, gain_db);
+    }
+}
+
 #[tauri::command]
 async fn open_link(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -432,8 +526,10 @@ fn main() {
             consoles_error: None,
             pads: vec![],
             steamless_running: false,
+            steam_running: false,
             conn: Conn { phase: "idle".into(), status: "Not connected".into(), ..Default::default() },
             settings,
+            profiles: profiles::Store::load(&data_dir()),
             session: None,
             titles: vec![],
         }),
@@ -444,7 +540,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state.clone())
-        .invoke_handler(tauri::generate_handler![get_state, sign_in, sign_out, refresh_consoles, set_auto_connect, connect, disconnect, open_link])
+        .invoke_handler(tauri::generate_handler![get_state, sign_in, sign_out, refresh_consoles, set_auto_connect, connect, disconnect, open_link, save_profile, delete_profile, assign_profile, watch_pads, test_haptic])
         .setup(move |app| {
             let handle = app.handle().clone();
             // Controllers.
