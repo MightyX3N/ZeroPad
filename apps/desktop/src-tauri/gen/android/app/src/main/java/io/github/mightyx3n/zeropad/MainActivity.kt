@@ -8,6 +8,8 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.libsdl.app.HIDDeviceManager
 import org.libsdl.app.SDL
 import org.libsdl.app.SDLControllerManager
@@ -45,6 +47,14 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     // The game is on the TV; keep this screen from locking while ZeroPad is open.
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    // Keep the app out from under the status bar, navigation bar and camera cut-out (Android
+    // draws apps edge to edge); the space around shows the app's background colour.
+    val content = findViewById<android.view.View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
+      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+      v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+      WindowInsetsCompat.CONSUMED
+    }
     // Back goes to the home screen and leaves ZeroPad (and the Xbox session) running, instead of
     // closing it by surprise in the middle of a game.
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {

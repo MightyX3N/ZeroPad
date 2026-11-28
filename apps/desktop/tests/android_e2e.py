@@ -122,6 +122,13 @@ class Page:
         time.sleep(0.6)
 
 
+def device_shot(name):
+    """The whole phone screen (status bar included), to see the app sits clear of it."""
+    png = subprocess.run(['adb', 'exec-out', 'screencap', '-p'], capture_output=True, timeout=60).stdout
+    with open(os.path.join(OUT, name), 'wb') as f:
+        f.write(png)
+
+
 def wait(fn, what, timeout=40):
     end = time.time() + timeout
     last = None
@@ -173,6 +180,7 @@ def main():
         wait(lambda: 'Mock Xbox' in p.text() and pill(p) == 'Not connected', 'console on Now playing', timeout=90)
         check(True, 'app starts on Android, signed in (test mode), console listed')
         p.shot('0-start.png')
+        device_shot('device-portrait.png')
         log = open(os.path.join(OUT, 'logcat.txt')).read()
         check('controllers unavailable' not in log, 'SDL started inside the Android app')
 
@@ -232,6 +240,7 @@ def main():
         w, h = p.js('return [window.innerWidth, window.innerHeight]')
         check(w > h, f'landscape ({w}x{h})')
         no_sideways(p, 'landscape')
+        device_shot('device-landscape.png')
         adb('shell', 'settings', 'put', 'system', 'user_rotation', '0')
         time.sleep(3)
         check(pill(p).startswith('Connected') or 'connected' in pill(p), 'still connected after rotating')
