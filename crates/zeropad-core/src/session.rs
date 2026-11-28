@@ -509,6 +509,11 @@ impl PeerConnectionEventHandler for Handler {
         if kind == RtpCodecKind::Video {
             *sh.video_track.lock().await = Some(track.clone());
         }
+        for ssrc in track.ssrcs().await {
+            if let Some(c) = track.codec(ssrc).await {
+                log::info!("{kind:?} stream from the Xbox: {}", c.mime_type);
+            }
+        }
         tokio::spawn(async move {
             use rtc::media::io::sample_builder::SampleBuilder;
             use rtc::rtp::codec::h264::H264Packet;

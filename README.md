@@ -25,6 +25,11 @@ Status: early test builds. See [Releases](https://github.com/MightyX3N/ZeroPad/r
   right stick top), off while holding, or toggled by any control; sensitivity, invert, and a fix
   for games' stick dead zone.
 - A tip when Steam is running, since Steam's desktop layout can take over the controller.
+- Android app (phones, tablets, Android TV): the same app; controllers read by SDL3 through
+  Android's own controller support and USB (Steam Controller dongle, DualSense, ...).
+- Show video (Wii U style): tap to see the game and hear it on this device. Decoded with the
+  device's own video decoder (WebCodecs). Picture: small (instant), good (reconnects once), or
+  always good.
 
 ## Layout
 
@@ -40,6 +45,8 @@ Status: early test builds. See [Releases](https://github.com/MightyX3N/ZeroPad/r
 
 ```
 cargo test -p zeropad-core -p zeropad-pads -p zeropad-desktop   # protocol, controllers (SDL virtual pads), profiles
+python3 apps/desktop/tests/e2e.py           # desktop app end to end (mock Xbox with a real H.264 stream)
+python3 apps/desktop/tests/android_e2e.py   # Android app on an emulator (run by the Android workflow)
 python3 apps/desktop/tests/e2e.py                   # the real app against the mock Xbox
 (cd tools/protocol-test && bun run test:e2e)        # protocol test program
 ```
