@@ -18,9 +18,12 @@ pub struct TestPads {
 impl TestPads {
     pub fn from_env() -> Option<TestPads> {
         let port: u16 = std::env::var("ZEROPAD_TEST_PAD_PORT").ok()?.parse().ok()?;
-        let sock = UdpSocket::bind(("127.0.0.1", port)).ok()?;
+        // Android: the emulator forwards the test's UDP port to the device's network address, not
+        // its loopback. Only ever opened when a test sets ZEROPAD_TEST_PAD_PORT.
+        let host = if cfg!(target_os = "android") { "0.0.0.0" } else { "127.0.0.1" };
+        let sock = UdpSocket::bind((host, port)).ok()?;
         sock.set_nonblocking(true).ok()?;
-        log::warn!("test controller port open on 127.0.0.1:{port}");
+        log::warn!("test controller port open on {host}:{port}");
         Some(TestPads { sock, pads: Vec::new() })
     }
 

@@ -4,6 +4,8 @@
 const T = window.__TAURI__
 const invoke = (cmd, args) => T.core.invoke(cmd, args)
 const $ = (id) => document.getElementById(id)
+const ANDROID = /Android/i.test(navigator.userAgent)
+const DEVICE = ANDROID ? 'device' : 'computer'
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
 let S = null            // latest snapshot from the backend
@@ -51,7 +53,7 @@ function paint(id, html) {
 function viewSignin() {
   const a = S.auth
   if (a.state === 'waiting') {
-    return `<p>Open <b>${esc(a.url)}</b> on this computer or your phone and enter this code:</p>
+    return `<p>Open <b>${esc(a.url)}</b> on this ${DEVICE} or another one and enter this code:</p>
       <div class="code">${esc(a.code)}</div>
       <div class="row"><button class="btn primary" data-key="open-link" data-act="open-link" data-url="${esc(a.url)}">Open ${esc(a.url.replace('https://', ''))}</button></div>
       <p class="muted small">ZeroPad continues by itself when you're done.</p>`
@@ -62,7 +64,7 @@ function viewSignin() {
 function padsList(compact) {
   const pads = S.pads.filter((p) => compact ? p.slot !== null : true)
   if (pads.length === 0) {
-    return `<div class="item"><div class="grow"><div class="name">No controller found</div><div class="muted small">Connect a controller to this computer with USB or Bluetooth.</div></div></div>`
+    return `<div class="item"><div class="grow"><div class="name">No controller found</div><div class="muted small">Connect a controller to this ${DEVICE} with USB or Bluetooth.</div></div></div>`
   }
   return pads.map((p) => `
     <li class="item ${p.ignored ? 'off' : ''}">
@@ -130,7 +132,7 @@ function viewPads() {
       ${S.steamless_running ? `<div class="warnbox">SteamlessController is running. ZeroPad reads the Steam Controller itself and ignores the copy SteamlessController makes, so you can close it.</div>` : ''}
       ${steamTip()}
       <ul class="list">${padsList(false)}</ul>
-      <p class="muted small">Works with PlayStation, Xbox, Switch, Steam and most other controllers connected to this computer.</p>
+      <p class="muted small">Works with PlayStation, Xbox, Switch, Steam and most other controllers connected to this ${DEVICE}.</p>
     </div>`
 }
 
