@@ -10,8 +10,15 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeropad-core = { path = "../zeropad-core" }
-sdl3 = { version = "0.22", features = ["build-from-source-static"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+# Desktop: SDL built in. Android: SDL as its own libSDL3.so, which the app loads first so SDL's
+# Java side (controllers, USB/Bluetooth HID) can register itself.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+sdl3 = { version = "0.22", features = ["build-from-source-static"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+sdl3 = { version = "0.22", features = ["build-from-source"] }
 
 [dev-dependencies]
 # Tests start the controller thread more than once in one process.

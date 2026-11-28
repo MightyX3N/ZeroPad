@@ -337,6 +337,11 @@ fn run(cmd_rx: mpsc::Receiver<Command>, on_event: &dyn Fn(PadEvent), ready: &mps
     sdl3::hint::set("SDL_JOYSTICK_HIDAPI_STEAM", "1");
     sdl3::hint::set("SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", "1");
     sdl3::hint::set("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE", "1");
+    // On Android SDL's Java side was set up by the app's activity; there is no SDL_main.
+    #[cfg(target_os = "android")]
+    unsafe {
+        sdl3::sys::main::SDL_SetMainReady();
+    }
     let sdl = sdl3::init().map_err(|e| e.to_string())?;
     let gp = sdl.gamepad().map_err(|e| e.to_string())?;
     let mut events = sdl.event_pump().map_err(|e| e.to_string())?;

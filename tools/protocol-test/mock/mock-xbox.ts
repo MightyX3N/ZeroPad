@@ -244,4 +244,5 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'mock: not found ' + p })
 })
 
-server.listen(PORT, '127.0.0.1', () => console.log('Mock Xbox listening on http://127.0.0.1:' + PORT + (REQUIRE_VIDEO ? ' (refuses offers without video)' : '')))
+const HOST = process.env.MOCK_HOST || '127.0.0.1' // 0.0.0.0 lets an Android emulator reach it
+server.listen(PORT, HOST, () => console.log('Mock Xbox listening on http://' + HOST + ':' + PORT + (REQUIRE_VIDEO ? ' (refuses offers without video)' : '')))
