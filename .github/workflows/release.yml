@@ -108,25 +108,29 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           sudo apt-get update && sudo apt-get install -y ninja-build
-      - name: Signing key (from GitHub secrets)
+      - name: Signing key (from GitHub secrets ZEROPAD_KEY and ZEROPAD_KEY_PASSWORD)
         id: key
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_BASE64: ${{ secrets.ZEROPAD_KEY }}
+          PASSWORD: ${{ secrets.ZEROPAD_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::warning::No Android signing key in the repository secrets (ANDROID_KEYSTORE_BASE64), so no APK in this release."
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$PASSWORD" ]; then
+            echo "::warning::Android signing key or its password missing from the repository secrets (ZEROPAD_KEY, ZEROPAD_KEY_PASSWORD), so no APK in this release."
             echo "ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zeropad.jks"
-          echo "ZEROPAD_KEYSTORE=$RUNNER_TEMP/zeropad.jks" >> "$GITHUB_ENV"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zeropad.keystore"
+          # The key's name (alias): the first private key in the keystore.
+          ALIAS=$(keytool -list -keystore "$RUNNER_TEMP/zeropad.keystore" -storepass "$PASSWORD" | grep PrivateKeyEntry | head -1 | cut -d, -f1)
+          test -n "$ALIAS" || { echo "::error::No private key found in ZEROPAD_KEY with that password"; exit 1; }
+          echo "ZEROPAD_KEYSTORE=$RUNNER_TEMP/zeropad.keystore" >> "$GITHUB_ENV"
+          echo "ZEROPAD_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
           echo "ok=true" >> "$GITHUB_OUTPUT"
       - name: Build the signed APK (phones and tablets, 64- and 32-bit ARM)
         if: steps.key.outputs.ok == 'true'
         working-directory: apps/desktop
         env:
-          ZEROPAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ZEROPAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ZEROPAD_KEYSTORE_PASSWORD: ${{ secrets.ZEROPAD_KEY_PASSWORD }}
         run: |
           npm ci
           npx tauri android build --apk --target aarch64 --target armv7
