@@ -82,4 +82,56 @@ jobs:
             ZeroPad test build: connect the controllers on this computer to your Xbox.
 
             Windows: download **ZeroPad-windows-x64-portable.zip**, unzip and run ZeroPad.exe (or use the setup zip to install).
+            Android: download **ZeroPad-android.apk** on the phone or tablet and open it (allow installing from your browser when asked).
             Windows may warn that the app is unknown: choose More info → Run anyway.
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Signing key (from GitHub secrets)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "ANDROID_KEYSTORE_BASE64 secret missing"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zeropad.jks"
+          echo "ZEROPAD_KEYSTORE=$RUNNER_TEMP/zeropad.jks" >> "$GITHUB_ENV"
+      - name: Build the signed APK (phones and tablets, 64- and 32-bit ARM)
+        working-directory: apps/desktop
+        env:
+          ZEROPAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ZEROPAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          npm ci
+          npx tauri android build --apk --target aarch64 --target armv7
+          mkdir -p ../../out
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk ../../out/ZeroPad-android.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs ../../out/ZeroPad-android.apk | head -3
+      - name: Read version
+        run: echo "VERSION=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: ZeroPad ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          files: out/*
+          prerelease: true
