@@ -114,8 +114,10 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.ZEROPAD_KEY }}
           PASSWORD: ${{ secrets.ZEROPAD_KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$PASSWORD" ]; then
-            echo "::warning::Android signing key or its password missing from the repository secrets (ZEROPAD_KEY, ZEROPAD_KEY_PASSWORD), so no APK in this release."
+          # No password secret: the key uses Android's standard default password.
+          PASSWORD="${PASSWORD:-android}"
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::No Android signing key in the repository secrets (ZEROPAD_KEY), so no APK in this release."
             echo "ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -125,12 +127,12 @@ jobs:
           test -n "$ALIAS" || { echo "::error::No private key found in ZEROPAD_KEY with that password"; exit 1; }
           echo "ZEROPAD_KEYSTORE=$RUNNER_TEMP/zeropad.keystore" >> "$GITHUB_ENV"
           echo "ZEROPAD_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "::add-mask::$PASSWORD"
+          echo "ZEROPAD_KEYSTORE_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
           echo "ok=true" >> "$GITHUB_OUTPUT"
       - name: Build the signed APK (phones and tablets, 64- and 32-bit ARM)
         if: steps.key.outputs.ok == 'true'
         working-directory: apps/desktop
-        env:
-          ZEROPAD_KEYSTORE_PASSWORD: ${{ secrets.ZEROPAD_KEY_PASSWORD }}
         run: |
           npm ci
           npx tauri android build --apk --target aarch64 --target armv7
