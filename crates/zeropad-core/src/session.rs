@@ -41,7 +41,60 @@ impl SessionOptions {
     pub fn controller_only(server_id: impl Into<String>) -> Self {
         Self { server_id: server_id.into(), quality: Quality::Lowest, video_kbps: 500 }
     }
+
+    /// A stream good enough to play on this device's screen (phone-sized stream, up to `kbps`).
+    pub fn with_video(server_id: impl Into<String>, kbps: u32) -> Self {
+        Self { server_id: server_id.into(), quality: Quality::Lowest, video_kbps: kbps }
+    }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+/// One encoded frame from the Xbox: H.264 access unit (Annex B, with start codes) or one Opus packet.
+#[derive(Debug, Clone)]
+pub struct MediaFrame {
+    pub kind: MediaKind,
+    /// Video: the frame can be decoded on its own (IDR, with SPS/PPS).
+    pub key: bool,
+    /// RTP timestamp (video 90 kHz, audio 48 kHz).
+    pub timestamp: u32,
+    pub data: bytes::Bytes,
+}
+
+/// Receives decoded-to-frames media while the video is shown on this device.
+pub type MediaSink = Arc<dyn Fn(MediaFrame) + Send + Sync>;
+
+fn nal_types(au: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i + 3 < au.len() {
+        let sc = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            3
+        } else if i + 4 < au.len() && au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1 {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push(au[i + sc] & 0x1f);
+        i += sc + 1;
+    }
+    out
+}
+
+fn has_sps(au: &[u8]) -> bool {
+    nal_types(au).contains(&7)
+}
+
+/// True if an Annex B access unit holds an IDR slice or SPS.
+pub fn is_keyframe(au: &[u8]) -> bool {
+    nal_types(au).iter().any(|t| *t == 5 || *t == 7)
+}
+
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -71,6 +124,11 @@ struct Shared {
     audio_bytes: AtomicU64,
     started: Instant,
     events: mpsc::UnboundedSender<SessionEvent>,
+    /// Where frames go while the video is shown on this device (None = not decoded at all).
+    media: std::sync::Mutex<Option<MediaSink>>,
+    video_track: Mutex<Option<Arc<dyn TrackRemote>>>,
+    /// SPS/PPS from the answer's sprop-parameter-sets (Annex B), for key frames that don't carry them.
+    parameter_sets: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Shared {
@@ -113,6 +171,9 @@ impl Session {
             audio_bytes: AtomicU64::new(0),
             started: Instant::now(),
             events: tx,
+            media: std::sync::Mutex::new(None),
+            video_track: Mutex::new(None),
+            parameter_sets: std::sync::Mutex::new(Vec::new()),
         });
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let session = Session { id: NEXT.fetch_add(1, Ordering::SeqCst), shared, api: Arc::new(Mutex::new(None)), pc: Arc::new(Mutex::new(None)) };
@@ -133,6 +194,29 @@ impl Session {
     /// Unique id of this session within the process.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Starts (Some) or stops (None) passing video and audio frames to `sink`. Starting asks the
+    /// Xbox for a fresh key frame so the picture appears at once.
+    pub async fn set_media_sink(&self, sink: Option<MediaSink>) {
+        let on = sink.is_some();
+        *self.shared.media.lock().unwrap() = sink;
+        if on {
+            self.request_keyframe().await;
+        }
+    }
+
+    /// Asks the Xbox for a key frame (RTCP picture loss indication).
+    pub async fn request_keyframe(&self) {
+        let track = self.shared.video_track.lock().await.clone();
+        if let Some(t) = track {
+            for ssrc in t.ssrcs().await {
+                let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc };
+                if let Err(e) = t.write_rtcp(vec![Box::new(pli)]).await {
+                    log::debug!("key frame request failed: {e}");
+                }
+            }
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -312,6 +396,7 @@ impl Session {
             bail!("The Xbox did not accept the connection offer: {}", answer.raw.chars().take(300).collect::<String>());
         };
         log::info!("Xbox answered the offer (channels: control {}, input {}, message {})", parsed["control"], parsed["input"], parsed["message"]);
+        *self.shared.parameter_sets.lock().unwrap() = sdp::h264_parameter_sets(answer_sdp);
         pc.set_remote_description(RTCSessionDescription::answer(answer_sdp.to_string())?).await?;
 
         // Send our network addresses once gathered (max 3 s).
@@ -417,17 +502,68 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        // Video and audio are received but never decoded; only their size is counted.
+        // Video and audio are always received (the Xbox insists on sending video) but only turned
+        // into frames while the video is shown on this device; otherwise just counted.
         let kind = track.kind().await;
         let sh = self.shared.clone();
+        if kind == RtpCodecKind::Video {
+            *sh.video_track.lock().await = Some(track.clone());
+        }
         tokio::spawn(async move {
+            use rtc::media::io::sample_builder::SampleBuilder;
+            use rtc::rtp::codec::h264::H264Packet;
+            let mut video = SampleBuilder::new(64, H264Packet::default(), 90_000);
+            let mut waiting_for_key = true;
+            let mut last_pli = Instant::now() - Duration::from_secs(10);
             while let Some(evt) = track.poll().await {
-                if let TrackRemoteEvent::OnRtpPacket(p) = evt {
-                    let n = p.payload.len() as u64;
-                    match kind {
-                        RtpCodecKind::Video => sh.video_bytes.fetch_add(n, Ordering::Relaxed),
-                        _ => sh.audio_bytes.fetch_add(n, Ordering::Relaxed),
-                    };
+                let TrackRemoteEvent::OnRtpPacket(p) = evt else { continue };
+                let n = p.payload.len() as u64;
+                let sink = sh.media.lock().unwrap().clone();
+                match kind {
+                    RtpCodecKind::Video => {
+                        sh.video_bytes.fetch_add(n, Ordering::Relaxed);
+                        let Some(sink) = sink else {
+                            waiting_for_key = true;
+                            continue;
+                        };
+                        video.push(Instant::now(), p);
+                        while let Some(sample) = video.pop(Instant::now()) {
+                            let key = is_keyframe(&sample.data);
+                            // Start (and restart after lost packets) on a key frame.
+                            if sample.prev_dropped_packets > 0 && !key {
+                                waiting_for_key = true;
+                            }
+                            if waiting_for_key && !key {
+                                // Lost the picture: ask for a key frame (at most once a second).
+                                if last_pli.elapsed() > Duration::from_secs(1) {
+                                    last_pli = Instant::now();
+                                    for ssrc in track.ssrcs().await {
+                                        let pli = rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc };
+                                        let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+                                    }
+                                }
+                                continue;
+                            }
+                            waiting_for_key = false;
+                            let mut data = sample.data;
+                            if key && !has_sps(&data) {
+                                let ps = sh.parameter_sets.lock().unwrap().clone();
+                                if !ps.is_empty() {
+                                    let mut v = ps;
+                                    v.extend_from_slice(&data);
+                                    data = v.into();
+                                }
+                            }
+                            sink(MediaFrame { kind: MediaKind::Video, key, timestamp: sample.packet_timestamp, data });
+                        }
+                    }
+                    _ => {
+                        sh.audio_bytes.fetch_add(n, Ordering::Relaxed);
+                        if let Some(sink) = sink {
+                            // One Opus packet per RTP packet.
+                            sink(MediaFrame { kind: MediaKind::Audio, key: true, timestamp: p.header.timestamp, data: p.payload.clone() });
+                        }
+                    }
                 }
             }
         });
@@ -605,5 +741,19 @@ pub async fn wait_ready(rx: &mut mpsc::UnboundedReceiver<SessionEvent>, timeout:
         if done {
             return Ok(seen);
         }
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::is_keyframe;
+
+    #[test]
+    fn finds_key_frames() {
+        // SPS + PPS + IDR
+        assert!(is_keyframe(&[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9]));
+        // P slice only
+        assert!(!is_keyframe(&[0, 0, 0, 1, 0x41, 1, 2, 3]));
+        assert!(!is_keyframe(&[]));
     }
 }

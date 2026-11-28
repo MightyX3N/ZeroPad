@@ -17,4 +17,4 @@ pub mod titles;
 pub use api::{Console, GssvClient, Quality};
 pub use auth::{Account, AuthState, DeviceCode};
 pub use input::{Buttons, GamepadFrame};
-pub use session::{Session, SessionEvent, SessionOptions};
+pub use session::{MediaFrame, MediaKind, MediaSink, Session, SessionEvent, SessionOptions};

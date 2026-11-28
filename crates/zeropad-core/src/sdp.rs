@@ -171,3 +171,35 @@ mod tests {
         assert_eq!(teredo_ipv4("fdcb:eb21:6ea6:aa8e:403:6310:b471:b1af"), None);
     }
 }
+
+/// H.264 SPS/PPS from `sprop-parameter-sets` in an SDP, as Annex B (start code before each).
+pub fn h264_parameter_sets(sdp: &str) -> Vec<u8> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    for line in sdp.lines() {
+        let Some(i) = line.find("sprop-parameter-sets=") else { continue };
+        let v = line[i + "sprop-parameter-sets=".len()..].split(';').next().unwrap_or("");
+        for part in v.split(',') {
+            if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(part.trim()) {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&b);
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod parameter_set_tests {
+    #[test]
+    fn reads_sprop() {
+        let sdp = "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;sprop-parameter-sets=Z0LgH5WgFAFuQA==,aM48gA==\r\n";
+        let ps = super::h264_parameter_sets(sdp);
+        assert_eq!(&ps[..5], &[0, 0, 0, 1, 0x67]);
+        assert!(ps.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]));
+        assert!(super::h264_parameter_sets("a=fmtp:111 minptime=10").is_empty());
+    }
+}
