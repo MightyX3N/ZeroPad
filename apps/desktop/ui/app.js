@@ -92,7 +92,8 @@ function viewPlaying() {
             ${p ? `<div class="stat"><div class="k">Played this session</div><div class="v" data-live="played">–</div></div>` : ''}
             <div class="stat"><div class="k">Console</div><div class="v">${esc(c.console ? c.console.device_name : 'Xbox')}</div></div>
           </div>
-          <div class="row"><button class="btn" data-key="disconnect" data-act="disconnect">Disconnect</button></div>
+          <div class="row"><button class="btn primary" data-key="show-video" data-act="show-video">Show video</button>
+            <button class="btn" data-key="disconnect" data-act="disconnect">Disconnect</button></div>
         </div></div></div>`
   } else if (c.phase === 'connecting') {
     main = `<div class="card grow stack">
@@ -120,8 +121,9 @@ function viewPlaying() {
       ${steamTip()}
       ${c.phase === 'connected' ? `<div class="card stack"><h2 style="margin:0">Connection</h2>
         <div class="kv"><span>Status</span><span>Connected${c.connected_after_ms ? ` in ${(c.connected_after_ms / 1000).toFixed(1)} s` : ''}</span></div>
-        <div class="kv"><span>Video (never shown)</span><span data-live="video">–</span></div>
+        <div class="kv"><span>Video${c.video ? '' : ' (not shown)'}</span><span data-live="video">–</span></div>
         <div class="kv"><span>Game audio</span><span data-live="audio">–</span></div></div>` : ''}
+      ${videoSettings()}
     </aside>`
   return main + side
 }
@@ -219,11 +221,14 @@ document.addEventListener('click', async (ev) => {
   if (act === 'open-link') call('open_link', { url: t.dataset.url })
   if (act === 'connect') { view = 'playing'; await call('connect', { serverId: t.dataset.id }); draw() }
   if (act === 'disconnect') await call('disconnect')
+  if (act === 'show-video') await showVideo(true)
+  if (act === 'vq') await call('set_video_settings', { quality: t.dataset.v })
   if (act === 'refresh') { t.disabled = true; try { await call('refresh_consoles') } finally { t.disabled = false } }
   if (act === 'signout') await call('sign_out')
   if (act === 'view') { view = t.dataset.view; draw() }
 })
 document.addEventListener('change', (ev) => {
+  if (ev.target.dataset.act === 'vsound') call('set_video_settings', { sound: ev.target.checked })
   if (ev.target.dataset.act === 'auto') call('set_auto_connect', { on: ev.target.checked })
 })
 

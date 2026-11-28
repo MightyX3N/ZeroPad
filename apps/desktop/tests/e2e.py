@@ -212,6 +212,34 @@ def keybinds(d):
     d.save_screenshot(os.path.join(OUT, '9-keys-sticks.png'))
 
 
+def show_video(d):
+    print('Show video: tap, picture and sound on this device, better stream, hide')
+    js(d, "document.querySelector('#tabs button[data-view=\"playing\"]').click()")
+    time.sleep(0.4)
+    sessions = mock_report()['sessionsStarted']
+    click_text(d, 'Show video')
+    check(js(d, "return !document.getElementById('video').hidden"), 'video covers the screen')
+    can = js(d, "return typeof window.VideoDecoder === 'function'")
+    if can:
+        wait(d, lambda: js(d, 'return window.__zpVideo.frames') > 10, 'video frames decoded', timeout=40)
+        check(True, 'the game picture is decoded and drawn')
+        wait(d, lambda: 'Good picture' in js(d, "return document.getElementById('vinfo').textContent"), 'good stream', timeout=40)
+        check(mock_report()['sessionsStarted'] == sessions + 1 and mock_report()['offers'][-1]['videoBitrate'] == 8000, 'reconnected once with the sharp stream')
+        f0 = js(d, 'return window.__zpVideo.frames'); time.sleep(1.5)
+        check(js(d, 'return window.__zpVideo.frames') - f0 > 15, 'picture keeps coming on the good stream')
+        d.save_screenshot(os.path.join(OUT, '11-video.png'))
+        press(0, 0.3)
+        time.sleep(0.5)
+        check(any(b.startswith('A@') for b in mock_report()['buttonsSeen']), 'controller still plays while the video shows')
+    else:
+        wait(d, lambda: 'can’t show the video' in js(d, "return document.getElementById('vmsg').textContent"), 'no-decoder message')
+        check(True, 'this web view has no video decoder: says so plainly (Linux WebKitGTK)')
+    js(d, "document.getElementById('vhide').click()")
+    time.sleep(0.8)
+    check(js(d, "return document.getElementById('video').hidden"), 'Hide video goes back to Now playing')
+    check('connected' in pill(d), 'still connected after hiding the video')
+
+
 def keybinds_not_connected(d, data_dir):
     print('Keybinds without a game: the usual profile is back')
     keys_tab(d, 'buttons')
@@ -256,7 +284,7 @@ def main():
     start(['Xvfb', ':99', '-screen', '0', '1400x1000x24'])
     time.sleep(0.5)
     start(['openbox'], env={'DISPLAY': ':99'})  # a window manager, so closing the window works like on a desktop
-    start(['bun', 'run', 'mock/mock-xbox.ts'], env={'MOCK_PORT': str(MOCK_PORT)}, cwd=os.path.join(ROOT, 'tools', 'protocol-test'), log=os.path.join(OUT, 'mock.log'))
+    start(['bun', 'run', 'mock/mock-xbox.ts'], env={'MOCK_PORT': str(MOCK_PORT), 'MOCK_MEDIA': '1'}, cwd=os.path.join(ROOT, 'tools', 'protocol-test'), log=os.path.join(OUT, 'mock.log'))
     time.sleep(2)
     data_dir = tempfile.mkdtemp(prefix='zeropad-e2e-')
     # First start: auto-connect off, so the user connects by hand.
@@ -326,6 +354,7 @@ def main():
         d.save_screenshot(os.path.join(OUT, '4-consoles.png'))
 
         keybinds(d)
+        show_video(d)
 
         print('Layout at phone size')
         d.set_window_size(390, 844)
@@ -377,10 +406,17 @@ def main():
         check(mock_report()['sessionsStarted'] == sessions_before + 1, 'auto-connect started one session')
         deleted_before = mock_report()['deleted']
         # Close the window like a user (the window manager's close button).
-        subprocess.run(['wmctrl', '-c', 'ZeroPad'], env={**os.environ, 'DISPLAY': ':99'})
-        end = time.time() + 8
+        # (Retried while the window manager hasn't picked the window up yet.)
+        end = time.time() + 10
         while time.time() < end and mock_report()['deleted'] != deleted_before + 1:
-            time.sleep(0.2)
+            r = subprocess.run(['wmctrl', '-c', 'ZeroPad'], env={**os.environ, 'DISPLAY': ':99'}, capture_output=True)
+            if r.returncode == 0:
+                for _ in range(15):
+                    if mock_report()['deleted'] == deleted_before + 1:
+                        break
+                    time.sleep(0.2)
+            else:
+                time.sleep(0.5)
         check(mock_report()['deleted'] == deleted_before + 1, 'closing the window ends the session on the Xbox')
     finally:
         try:

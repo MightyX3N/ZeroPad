@@ -33,6 +33,11 @@
     <section class="view" id="view-keys" hidden></section>
     <section class="view" id="view-consoles" hidden></section>
   </main>
+  <div id="video" hidden>
+    <canvas id="vcanvas"></canvas>
+    <div id="vmsg" class="vmsg" hidden></div>
+    <div class="vbar" id="vbar"><span id="vinfo" class="muted small"></span><button class="btn small" type="button" id="vhide">Hide video</button></div>
+  </div>
   <dialog id="picker" aria-labelledby="pickerTitle"><div class="stack">
     <h2 id="pickerTitle"></h2>
     <p class="muted small" id="pickerHint" hidden></p>
@@ -43,5 +48,6 @@
 </div>
 <script src="app.js"></script>
 <script src="keys.js"></script>
+<script src="video.js"></script>
 </body>
 </html>

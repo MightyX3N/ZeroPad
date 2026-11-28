@@ -8,7 +8,9 @@
 // Env: MOCK_PORT (default 4000), MOCK_REQUIRE_VIDEO=1 to refuse offers without video.
 
 import http from 'node:http'
-import { RTCPeerConnection, MediaStreamTrack } from 'werift'
+import dgram from 'node:dgram'
+import { spawn } from 'node:child_process'
+import { RTCPeerConnection, MediaStreamTrack, useH264, useOPUS } from 'werift'
 
 // werift can throw from a UDP socket after a peer is closed; a real console would just carry on.
 process.on('uncaughtException', (e) => console.error('mock: ignored error:', (e as any)?.message || e))
@@ -29,6 +31,26 @@ interface Session {
     iceEmptyServed: number
 }
 const sessions = new Map<string, Session>()
+
+// MOCK_MEDIA=1: send a real game-like stream like the console does: an H.264 test picture and an
+// Opus tone, made by ffmpeg as RTP and passed on to every session's video/audio track.
+const mediaTracks = { video: new Set<MediaStreamTrack>(), audio: new Set<MediaStreamTrack>() }
+if (process.env.MOCK_MEDIA === '1') {
+    const vport = 47900 + Math.floor(Math.random() * 50), aport = vport + 60
+    for (const [port, kind] of [[vport, 'video'], [aport, 'audio']] as const) {
+        const sock = dgram.createSocket('udp4')
+        sock.on('message', (buf) => { for (const t of mediaTracks[kind]) t.writeRtp(buf) })
+        sock.bind(port, '127.0.0.1')
+    }
+    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re',
+        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+        '-map', '0:v', '-c:v', 'libx264', '-profile:v', 'baseline', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30',
+        '-x264-params', 'repeat-headers=1', '-payload_type', '102', '-f', 'rtp', `rtp://127.0.0.1:${vport}?pkt_size=1200`,
+        '-map', '1:a', '-c:a', 'libopus', '-ac', '2', '-b:a', '64k', '-payload_type', '111', '-f', 'rtp', `rtp://127.0.0.1:${aport}`],
+        { stdio: ['ignore', 'ignore', 'inherit'] })
+    process.on('exit', () => ff.kill())
+    console.log('Mock media: ffmpeg test picture and tone')
+}
 
 const report = {
     sessionsStarted: 0,
@@ -119,7 +141,8 @@ async function handleOffer(s: Session, offerSdp: string) {
         return
     }
 
-    const pc = new RTCPeerConnection({ iceServers: [] })
+    // Like the console: H.264 video, Opus audio.
+    const pc = new RTCPeerConnection({ iceServers: [], codecs: { video: [useH264()], audio: [useOPUS()] } })
     s.pc = pc
     pc.onIceCandidate.subscribe((c) => { if (c) s.localCandidates.push(c.toJSON()) })
 
@@ -153,7 +176,10 @@ async function handleOffer(s: Session, offerSdp: string) {
     for (const t of pc.getTransceivers()) {
         if (t.kind === 'audio' || t.kind === 'video') {
             t.setDirection(t.kind === 'audio' ? 'sendrecv' : 'sendonly')
-            await t.sender.replaceTrack(new MediaStreamTrack({ kind: t.kind }))
+            const track = new MediaStreamTrack({ kind: t.kind })
+            await t.sender.replaceTrack(track)
+            mediaTracks[t.kind as 'audio' | 'video'].add(track)
+            pc.connectionStateChange.subscribe((st) => { if (st === 'closed' || st === 'failed') mediaTracks[t.kind as 'audio' | 'video'].delete(track) })
         }
     }
     const answer = await pc.createAnswer()

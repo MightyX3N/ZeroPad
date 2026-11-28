@@ -158,7 +158,7 @@ def no_sideways(p, label):
 def main():
     os.makedirs(OUT, exist_ok=True)
     mock = subprocess.Popen(['bun', 'run', 'mock/mock-xbox.ts'], cwd=os.path.join(ROOT, 'tools', 'protocol-test'),
-                            env={**os.environ, 'MOCK_PORT': str(MOCK_PORT), 'MOCK_HOST': '0.0.0.0'},
+                            env={**os.environ, 'MOCK_PORT': str(MOCK_PORT), 'MOCK_HOST': '0.0.0.0', 'MOCK_MEDIA': '1'},
                             stdout=open(os.path.join(OUT, 'mock.log'), 'w'), stderr=subprocess.STDOUT)
     logcat = None
     try:
@@ -231,6 +231,30 @@ def main():
         check(True, 'touchpad finger shown live')
         pad('touch 0 0 0.5 0.1')
         p.shot('2-keys-touchpads.png')
+
+        print('Show video: picture and sound on the phone, sharper stream, hide')
+        p.tab('playing')
+        sessions = mock_report()['sessionsStarted']
+        p.click_text('Show video')
+        check(p.js("return !document.getElementById('video').hidden"), 'video covers the screen')
+        check(p.js("return typeof window.VideoDecoder === 'function' && typeof window.AudioDecoder === 'function'"), 'Android WebView has video and audio decoders')
+        wait(lambda: p.js('return window.__zpVideo.frames') > 10, 'video frames decoded', timeout=60)
+        check(True, 'the game picture is decoded and drawn')
+        wait(lambda: 'Good picture' in p.js("return document.getElementById('vinfo').textContent"), 'good stream', timeout=60)
+        r = mock_report()
+        check(r['sessionsStarted'] == sessions + 1 and r['offers'][-1]['videoBitrate'] == 8000, 'reconnected once with the sharp stream')
+        f0 = p.js('return window.__zpVideo.frames'); time.sleep(2)
+        fps = (p.js('return window.__zpVideo.frames') - f0) / 2
+        check(fps > 15, f'picture keeps coming ({fps:.0f} fps)')
+        check(p.js('return window.__zpVideo.audioFrames') > 20, 'game sound decoded')
+        varied = p.js("const c = document.getElementById('vcanvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; const s = new Set(); for (let i = 0; i < d.length; i += 4 * 997) s.add(d[i] >> 5 << 6 | d[i+1] >> 5 << 3 | d[i+2] >> 5); return s.size")
+        check(varied > 4, f'the canvas shows a real picture ({varied} colours sampled)')
+        device_shot('device-video.png')
+        press(0, 0.3); time.sleep(0.5)
+        check(any(b.startswith('A@') for b in mock_report()['buttonsSeen']), 'controller still plays while the video shows')
+        p.js("document.getElementById('vhide').click()")
+        time.sleep(1)
+        check(p.js("return document.getElementById('video').hidden"), 'Hide video goes back to Now playing')
 
         print('Layout: portrait and landscape')
         no_sideways(p, 'portrait')

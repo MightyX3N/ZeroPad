@@ -6,7 +6,8 @@
 //!   zeropad-cli connect [NAME]    connect this device's controllers to an Xbox (Ctrl+C to stop)
 //!
 //! Options for connect: --full-video (normal video quality), --seconds N (stop after N s),
-//! --test-press (no controllers: press A every second, for testing).
+//! --test-press (no controllers: press A every second, for testing), --video-test (receive the
+//! video and sound as frames for 5 s after connecting and print what arrived).
 
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -71,17 +72,53 @@ async fn list_consoles(account: &Account) -> Result<Vec<zeropad_core::Console>> 
     GssvClient::new(t.base_uri, t.token, Quality::Lowest).consoles().await
 }
 
+/// Shows the stream as frames for 5 seconds and prints what arrived (no decoding).
+async fn video_report(s: Session) {
+    use std::sync::Mutex as M;
+    use zeropad_core::{MediaFrame, MediaKind};
+    #[derive(Default)]
+    struct C { video: u32, keys: u32, bytes: usize, audio: u32, first_key_has_sps: Option<bool> }
+    let c = Arc::new(M::new(C::default()));
+    let c2 = c.clone();
+    s.set_media_sink(Some(Arc::new(move |f: MediaFrame| {
+        let mut c = c2.lock().unwrap();
+        match f.kind {
+            MediaKind::Video => {
+                c.video += 1;
+                c.bytes += f.data.len();
+                if f.key {
+                    c.keys += 1;
+                    if c.first_key_has_sps.is_none() {
+                        c.first_key_has_sps = Some(f.data.windows(5).any(|w| w[..4] == [0, 0, 0, 1] && w[4] & 0x1f == 7) || f.data.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7));
+                    }
+                }
+            }
+            MediaKind::Audio => c.audio += 1,
+        }
+    })))
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    s.set_media_sink(None).await;
+    let c = c.lock().unwrap();
+    println!(
+        "VIDEO-TEST video frames {} ({} key, {} KB), audio packets {}, first key frame has SPS: {:?}",
+        c.video, c.keys, c.bytes / 1024, c.audio, c.first_key_has_sps
+    );
+}
+
 async fn connect(account: Arc<Account>, args: &[String]) -> Result<()> {
     let mut want: Option<String> = None;
     let mut quality = Quality::Lowest;
     let mut seconds: Option<u64> = None;
     let mut test_press = false;
+    let mut video_test = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--full-video" => quality = Quality::Full,
             "--seconds" => seconds = it.next().and_then(|s| s.parse().ok()),
             "--test-press" => test_press = true,
+            "--video-test" => video_test = true,
             other => want = Some(other.to_string()),
         }
     }
@@ -94,8 +131,10 @@ async fn connect(account: Arc<Account>, args: &[String]) -> Result<()> {
     .clone();
     println!("Connecting to {} ({})…", console.device_name, console.power_state);
 
-    let mut opts = SessionOptions::controller_only(&console.server_id);
-    opts.quality = quality;
+    let mut opts = if video_test { SessionOptions::with_video(&console.server_id, 8000) } else { SessionOptions::controller_only(&console.server_id) };
+    if quality == Quality::Full {
+        opts.quality = quality;
+    }
     let (session, mut events) = Session::start(account.clone(), opts);
 
     // Controllers on this device.
@@ -164,7 +203,13 @@ async fn connect(account: Arc<Account>, args: &[String]) -> Result<()> {
                 };
                 match &e {
                     SessionEvent::Status { text } => println!("{text}"),
-                    SessionEvent::Ready { after_ms } => println!("Connected in {:.1} s. Your controllers now play on the Xbox. Ctrl+C to stop.", *after_ms as f64 / 1000.0),
+                    SessionEvent::Ready { after_ms } => {
+                        println!("Connected in {:.1} s. Your controllers now play on the Xbox. Ctrl+C to stop.", *after_ms as f64 / 1000.0);
+                        if video_test {
+                            let s = session.clone();
+                            tokio::spawn(async move { video_report(s).await });
+                        }
+                    }
                     SessionEvent::Title(t) => println!("Running on Xbox: title {} ({})", t.title_id, t.package),
                     SessionEvent::Rumble(v) => {
                         log::debug!("rumble {v:?}");

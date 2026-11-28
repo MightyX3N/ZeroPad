@@ -91,8 +91,7 @@ abstract class BuildTask : DefaultTask() {
         // Usually copied next to the app's library by the sdl3 crate; when the build was restored
         // from a cache, take it from the sdl3-sys build output instead.
         val sdl = File(profileDir, "libSDL3.so").takeIf { it.exists() }
-            ?: File(profileDir, "build").listFiles { f -> f.name.startsWith("sdl3-sys-") }
-                ?.map { File(it, "out/lib/libSDL3.so") }?.filter { it.exists() }?.maxByOrNull { it.lastModified() }
+            ?: File(profileDir, "build").walkTopDown().filter { it.name == "libSDL3.so" && it.isFile }.maxByOrNull { it.lastModified() }
             ?: throw GradleException("libSDL3.so not found in $profileDir")
         val dest = File(projectDir, "src/main/jniLibs/$abi/libSDL3.so")
         dest.parentFile.mkdirs()

@@ -19,6 +19,8 @@ sdl3 = { version = "0.22", features = ["build-from-source-static"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 sdl3 = { version = "0.22", features = ["build-from-source"] }
+# Direct dependency so build.rs learns where libSDL3.so was built (DEP_SDL3_OUT_DIR).
+sdl3-sys = { version = "0.7", features = ["build-from-source"] }
 
 [dev-dependencies]
 # Tests start the controller thread more than once in one process.

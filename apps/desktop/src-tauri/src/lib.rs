@@ -29,12 +29,20 @@ fn now_secs() -> u64 {
 struct Settings {
     last_console: Option<String>,
     auto_connect: bool,
+    /// Show video picture: "low" (the small stream, instant), "upgrade" (switch to a good stream
+    /// when shown: reconnects once), "always" (good stream from the start; more data).
+    video_quality: String,
+    /// Play the game sound on this device while the video is shown.
+    video_sound: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { last_console: None, auto_connect: true }
+        Self { last_console: None, auto_connect: true, video_quality: "upgrade".into(), video_sound: true }
     }
 }
+
+/// Video bitrate (kbit/s) for a stream shown on this device.
+const VIDEO_KBPS: u32 = 8000;
 
 #[derive(Debug, Clone, Serialize, Default)]
 struct Playing {
@@ -56,6 +64,10 @@ struct Conn {
     video_kbps: u32,
     audio_kbps: u32,
     playing: Option<Playing>,
+    /// The session carries a good video stream (not just the tiny one).
+    hd: bool,
+    /// The video is being shown on this device.
+    video: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +101,8 @@ struct Inner {
 struct App {
     account: Arc<Account>,
     inner: Mutex<Inner>,
+    /// Where video/audio frames go while the video is shown (the web view's channel).
+    video_channel: std::sync::Mutex<Option<tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>>>,
     pads: std::sync::Mutex<Option<Pads>>,
     last_nav: std::sync::Mutex<Option<(u16, Instant)>>,
 }
@@ -234,12 +248,21 @@ async fn connect(app: AppHandle, st: State<'_, AppState>, server_id: String) -> 
 }
 
 async fn connect_inner(app: AppHandle, st: AppState, server_id: String) -> Result<(), String> {
+    let hd = st.inner.lock().await.settings.video_quality == "always";
+    connect_with(app, st, server_id, hd, false).await
+}
+
+/// Starts a session. `hd`: with a good video stream. `video`: the video is being shown (keep
+/// showing it once connected).
+async fn connect_with(app: AppHandle, st: AppState, server_id: String, hd: bool, video: bool) -> Result<(), String> {
     disconnect_inner(&st).await;
-    let (session, mut events) = Session::start(st.account.clone(), SessionOptions::controller_only(&server_id));
+    let opts = if hd { SessionOptions::with_video(&server_id, VIDEO_KBPS) } else { SessionOptions::controller_only(&server_id) };
+    let (session, mut events) = Session::start(st.account.clone(), opts);
     {
         let mut i = st.inner.lock().await;
         let console = i.consoles.iter().find(|c| c.server_id == server_id).cloned();
-        i.conn = Conn { phase: "connecting".into(), console, status: "Starting…".into(), ..Default::default() };
+        let playing = i.conn.playing.clone().filter(|_| video);
+        i.conn = Conn { phase: "connecting".into(), console, status: "Starting…".into(), hd, video, playing, ..Default::default() };
         i.session = Some(session.clone());
         i.settings.last_console = Some(server_id.clone());
         App::save_settings(&i.settings);
@@ -277,6 +300,9 @@ async fn handle_session_event(app: &AppHandle, st: &AppState, session: &Session,
                 i.conn.phase = "connected".into();
                 i.conn.status = "Connected".into();
                 i.conn.connected_after_ms = Some(*after_ms);
+                if i.conn.video {
+                    attach_video(st, session).await;
+                }
             }
             SessionEvent::Stats { video_kbps, audio_kbps } => {
                 i.conn.video_kbps = *video_kbps;
@@ -356,6 +382,75 @@ async fn disconnect_inner(st: &AppState) {
         i.conn.status = "Disconnected".into();
     }
     apply_profiles(st, &i);
+}
+
+/// Sends the session's video and audio frames to the web view's channel. Each message:
+/// [kind: 1 video / 2 audio][key: 0/1][RTP timestamp: u32 LE] + the frame.
+async fn attach_video(st: &AppState, session: &Session) {
+    let ch = st.video_channel.lock().unwrap().clone();
+    let Some(ch) = ch else { return };
+    let sink: zeropad_core::MediaSink = Arc::new(move |f: zeropad_core::MediaFrame| {
+        let mut b = Vec::with_capacity(f.data.len() + 6);
+        b.push(if f.kind == zeropad_core::MediaKind::Video { 1 } else { 2 });
+        b.push(f.key as u8);
+        b.extend_from_slice(&f.timestamp.to_le_bytes());
+        b.extend_from_slice(&f.data);
+        let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(b));
+    });
+    session.set_media_sink(Some(sink)).await;
+}
+
+/// Show (or hide) the game's video on this device, Wii U style. With the "upgrade" setting the
+/// first time it is shown in a session, ZeroPad reconnects with a good stream (a few seconds).
+#[tauri::command]
+fn video_channel(st: State<'_, AppState>, channel: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) {
+    *st.video_channel.lock().unwrap() = Some(channel);
+}
+
+#[tauri::command]
+async fn show_video(app: AppHandle, st: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let st = st.inner().clone();
+    let (session, upgrade, server) = {
+        let mut i = st.inner.lock().await;
+        i.conn.video = on;
+        let upgrade = on && !i.conn.hd && i.settings.video_quality == "upgrade" && i.conn.phase == "connected";
+        (i.session.clone(), upgrade, i.conn.console.as_ref().map(|c| c.server_id.clone()))
+    };
+    let Some(session) = session else { return Err("Not connected".into()) };
+    if on {
+        // Show the stream there is right away; then switch to the good one if wanted.
+        attach_video(&st, &session).await;
+        if upgrade {
+            if let Some(server) = server {
+                push(&app).await;
+                let app2 = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = connect_with(app2, st, server, true, true).await;
+                });
+                return Ok(());
+            }
+        }
+    } else {
+        session.set_media_sink(None).await;
+    }
+    push(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_video_settings(app: AppHandle, st: State<'_, AppState>, quality: Option<String>, sound: Option<bool>) -> Result<(), String> {
+    {
+        let mut i = st.inner.lock().await;
+        if let Some(q) = quality.filter(|q| ["low", "upgrade", "always"].contains(&q.as_str())) {
+            i.settings.video_quality = q;
+        }
+        if let Some(s) = sound {
+            i.settings.video_sound = s;
+        }
+        App::save_settings(&i.settings);
+    }
+    push(&app).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -543,6 +638,7 @@ pub fn run() {
             session: None,
             titles: vec![],
         }),
+        video_channel: std::sync::Mutex::new(None),
         pads: std::sync::Mutex::new(None),
         last_nav: std::sync::Mutex::new(None),
     });
@@ -550,7 +646,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(state.clone())
-        .invoke_handler(tauri::generate_handler![get_state, sign_in, sign_out, refresh_consoles, set_auto_connect, connect, disconnect, open_link, save_profile, delete_profile, assign_profile, watch_pads, test_haptic])
+        .invoke_handler(tauri::generate_handler![get_state, sign_in, sign_out, refresh_consoles, set_auto_connect, connect, disconnect, open_link, save_profile, delete_profile, assign_profile, watch_pads, test_haptic, show_video, set_video_settings, video_channel])
         .setup(move |app| {
             let handle = app.handle().clone();
             // Controllers.

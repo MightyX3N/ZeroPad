@@ -6709,6 +6709,7 @@ version = "0.2.2"
 dependencies = [
  "log",
  "sdl3",
+ "sdl3-sys",
  "serde",
  "serde_json",
  "sysinfo",
