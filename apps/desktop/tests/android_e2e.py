@@ -270,10 +270,11 @@ def main():
         check(pill(p).startswith('Connected') or 'connected' in pill(p), 'still connected after rotating')
 
         print('Android back button keeps the session')
+        deleted_before_back = mock_report()['deleted']
         adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
         time.sleep(2)
         check(adb('shell', 'pidof', PKG, check_=False).strip() != '', 'app still running after Back')
-        check(mock_report()['deleted'] == 0, 'Xbox session still open after Back')
+        check(mock_report()['deleted'] == deleted_before_back, 'Xbox session still open after Back')
         adb('shell', 'am', 'start', '-W', '-n', f'{PKG}/.MainActivity')
         time.sleep(2)
 

@@ -109,13 +109,20 @@ jobs:
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Signing key (from GitHub secrets)
+        id: key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          test -n "$KEYSTORE_BASE64" || { echo "ANDROID_KEYSTORE_BASE64 secret missing"; exit 1; }
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::No Android signing key in the repository secrets (ANDROID_KEYSTORE_BASE64), so no APK in this release."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zeropad.jks"
           echo "ZEROPAD_KEYSTORE=$RUNNER_TEMP/zeropad.jks" >> "$GITHUB_ENV"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
       - name: Build the signed APK (phones and tablets, 64- and 32-bit ARM)
+        if: steps.key.outputs.ok == 'true'
         working-directory: apps/desktop
         env:
           ZEROPAD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -127,8 +134,10 @@ jobs:
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk ../../out/ZeroPad-android.apk
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs ../../out/ZeroPad-android.apk | head -3
       - name: Read version
+        if: steps.key.outputs.ok == 'true'
         run: echo "VERSION=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_ENV"
       - uses: softprops/action-gh-release@v2
+        if: steps.key.outputs.ok == 'true'
         with:
           tag_name: v${{ env.VERSION }}
           name: ZeroPad ${{ env.VERSION }}
